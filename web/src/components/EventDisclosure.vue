@@ -8,12 +8,18 @@ const props = withDefaults(defineProps<{
   open?: boolean
 }>(), { open: false })
 
+const emit = defineEmits<{ expand: [] }>()
 const expanded = ref(props.open)
 
-watch(() => props.open, value => { expanded.value = value })
+watch(() => props.open, value => {
+  expanded.value = value
+  if (value) emit('expand')
+})
 
 function onToggle(event: Event) {
-  expanded.value = (event.currentTarget as HTMLDetailsElement).open
+  const next = (event.currentTarget as HTMLDetailsElement).open
+  expanded.value = next
+  if (next) emit('expand')
 }
 </script>
 

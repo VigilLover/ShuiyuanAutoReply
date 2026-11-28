@@ -6,7 +6,13 @@ export interface ToolStep {
   key: string
   name: string
   arguments: unknown
+  argsPreview?: string
+  startEventId?: number
+  startDeferred?: boolean
   output: string
+  outputPreview?: string
+  endEventId?: number
+  endDeferred?: boolean
   status: 'running' | 'completed' | 'failed'
   elapsed?: number
   hint?: string
@@ -25,6 +31,9 @@ export interface Round {
   failed?: string
   prompt?: RunEvent
   reasoning?: string
+  reasoningEventId?: number
+  reasoningLength?: number
+  reasoningDeferred?: boolean
   tools: ToolStep[]
 }
 
@@ -128,7 +137,18 @@ export function groupRounds(events: RunEvent[]): Round[] {
         break
       }
       case 'model.reasoning': {
-        if (typeof payload.text === 'string' && payload.text.trim()) ensureRound().reasoning = payload.text
+        if (typeof payload.text === 'string' && payload.text.trim()) {
+          const round = ensureRound()
+          round.reasoning = payload.text
+          round.reasoningEventId = event.id
+          round.reasoningLength = payload.text.length
+          round.reasoningDeferred = false
+        } else if (event.payload_deferred && num(payload.text_length) > 0) {
+          const round = ensureRound()
+          round.reasoningEventId = event.id
+          round.reasoningLength = num(payload.text_length)
+          round.reasoningDeferred = true
+        }
         break
       }
       case 'model.completed':
@@ -155,6 +175,9 @@ export function groupRounds(events: RunEvent[]): Round[] {
           key: `${event.id}`,
           name: String(payload.name || 'unknown'),
           arguments: payload.arguments,
+          argsPreview: typeof payload.arguments_preview === 'string' ? payload.arguments_preview : undefined,
+          startEventId: event.id,
+          startDeferred: Boolean(event.payload_deferred),
           output: '',
           status: 'running',
         }
@@ -173,8 +196,11 @@ export function groupRounds(events: RunEvent[]): Round[] {
         const step = index >= 0 ? openTools.splice(index, 1)[0] : undefined
         if (step) {
           step.output = String(payload.output ?? '')
+          step.outputPreview = typeof payload.output_preview === 'string' ? payload.output_preview : undefined
+          step.endEventId = event.id
+          step.endDeferred = Boolean(event.payload_deferred)
           step.status = event.type === 'tool.failed' ? 'failed' : 'completed'
-          step.hint = outputHint(step.output)
+          step.hint = typeof payload.hint === 'string' ? payload.hint : outputHint(step.output)
         }
         break
       }

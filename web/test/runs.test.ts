@@ -89,3 +89,38 @@ test('reasoning stays with its round and failed usage is counted once across ret
   assert.equal(summary.reasoningTokens, 60)
   assert.equal(groupRounds([ev('model.started'), ev('model.completed')])[0].reasoning, undefined)
 })
+
+test('deferred reasoning and tool events preserve metadata for on-demand expansion', () => {
+  const deferredReasoning: RunEvent = {
+    id: 101,
+    run_id: 'r',
+    type: 'model.reasoning',
+    payload: { text_length: 4200 },
+    payload_deferred: true,
+    created_at: '2026-09-19T00:01:01Z',
+  }
+  const deferredToolStart: RunEvent = {
+    id: 102,
+    run_id: 'r',
+    type: 'tool.started',
+    payload: { name: 'forum_search', arguments_preview: 'query=test' },
+    payload_deferred: true,
+    created_at: '2026-09-19T00:01:02Z',
+  }
+  const deferredToolFail: RunEvent = {
+    id: 103,
+    run_id: 'r',
+    type: 'tool.failed',
+    payload: { name: 'forum_search', output_preview: '{"status":"error"}', hint: '重试一次' },
+    payload_deferred: true,
+    created_at: '2026-09-19T00:01:03Z',
+  }
+  const rounds = groupRounds([ev('model.prompt_prepared', { message_count: 2 }), ev('model.started'), deferredReasoning, deferredToolStart, deferredToolFail])
+  assert.equal(rounds[0].reasoningDeferred, true)
+  assert.equal(rounds[0].reasoningEventId, 101)
+  assert.equal(rounds[0].reasoningLength, 4200)
+  assert.equal(rounds[0].tools[0].startDeferred, true)
+  assert.equal(rounds[0].tools[0].argsPreview, 'query=test')
+  assert.equal(rounds[0].tools[0].endDeferred, true)
+  assert.equal(rounds[0].tools[0].hint, '重试一次')
+})

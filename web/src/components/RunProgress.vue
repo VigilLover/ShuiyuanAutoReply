@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, reactive, watch } from 'vue'
 import {
   PhCaretRight,
   PhCheckCircle,
@@ -8,7 +8,7 @@ import {
   PhWarningCircle,
   PhWrench,
 } from '@phosphor-icons/vue'
-import type { RunEvent } from '../api'
+import { loadEventPayload, type RunEvent } from '../api'
 import { STOP_REASON_LABELS, formatSeconds, formatTokens, groupRounds, runSummary, type Round, type ToolStep } from '../runs'
 import BrandLoader from './BrandLoader.vue'
 import PromptEvent from './PromptEvent.vue'
@@ -18,7 +18,21 @@ const props = defineProps<{
   events: RunEvent[]
   running?: boolean
   statusLabel?: string
+  conversationId?: string
 }>()
+
+interface LoadedToolState {
+  loading: boolean
+  error: string
+  arguments?: unknown
+  output?: string
+}
+
+const loadedTools = reactive<Record<string, LoadedToolState>>({})
+
+watch(() => props.conversationId, () => {
+  for (const key of Object.keys(loadedTools)) delete loadedTools[key]
+})
 
 const rounds = computed(() => groupRounds(props.events))
 const summary = computed(() => runSummary(props.events))
@@ -73,12 +87,60 @@ function argsPreview(step: ToolStep): string {
     .join('  ')
 }
 
-function prettyOutput(step: ToolStep): string {
+function prettyOutputText(output: string): string {
   try {
-    return JSON.stringify(JSON.parse(step.output), null, 2)
+    return JSON.stringify(JSON.parse(output), null, 2)
   } catch {
-    return step.output
+    return output
   }
+}
+
+function toolArguments(step: ToolStep): unknown {
+  const loaded = loadedTools[step.key]
+  if (loaded && loaded.arguments !== undefined) return loaded.arguments
+  return step.arguments
+}
+
+function toolOutput(step: ToolStep): string {
+  const loaded = loadedTools[step.key]
+  if (loaded && loaded.output !== undefined) return loaded.output
+  return step.output
+}
+
+async function loadToolStep(step: ToolStep) {
+  if (!props.conversationId) return
+  if (!step.startDeferred && !step.endDeferred) return
+  const state = (loadedTools[step.key] ||= { loading: false, error: '' })
+  if (state.loading) return
+  if ((!step.startDeferred || state.arguments !== undefined) && (!step.endDeferred || state.output !== undefined)) return
+  state.loading = true
+  state.error = ''
+  try {
+    const tasks: Promise<void>[] = []
+    if (step.startDeferred && state.arguments === undefined && step.startEventId) {
+      tasks.push(
+        loadEventPayload(props.conversationId, step.startEventId).then(payload => {
+          state.arguments = payload.arguments ?? ''
+        }),
+      )
+    }
+    if (step.endDeferred && state.output === undefined && step.endEventId) {
+      tasks.push(
+        loadEventPayload(props.conversationId, step.endEventId).then(payload => {
+          state.output = String(payload.output ?? '')
+        }),
+      )
+    }
+    await Promise.all(tasks)
+  } catch (error) {
+    state.error = String(error)
+  } finally {
+    state.loading = false
+  }
+}
+
+function onToolToggle(step: ToolStep, event: Event) {
+  if ((event.currentTarget as HTMLDetailsElement).open) void loadToolStep(step)
 }
 
 function roundLabel(round: Round): string {
@@ -124,17 +186,32 @@ const stopLabel = computed(() => summary.value.stopReason ? (STOP_REASON_LABELS[
               <em v-if="round.cacheReadTokens">· 缓存 {{ formatTokens(round.cacheReadTokens) }}</em>
             </span>
           </header>
-          <PromptEvent v-if="round.prompt" :payload="round.prompt.payload" class="run-round-prompt" />
-          <ReasoningEvent v-if="round.reasoning" :text="round.reasoning" class="run-round-reasoning" />
+          <PromptEvent
+            v-if="round.prompt"
+            :payload="round.prompt.payload"
+            :conversation-id="conversationId"
+            :event-id="round.prompt.id"
+            :deferred="round.prompt.payload_deferred"
+            class="run-round-prompt"
+          />
+          <ReasoningEvent
+            v-if="round.reasoning || (round.reasoningDeferred && round.reasoningLength)"
+            :text="round.reasoning"
+            :conversation-id="conversationId"
+            :event-id="round.reasoningEventId"
+            :deferred="round.reasoningDeferred"
+            :text-length="round.reasoningLength"
+            class="run-round-reasoning"
+          />
           <p v-if="round.failed" class="run-round-error">{{ round.failed }}</p>
           <ul v-if="round.tools.length" class="run-tool-list">
             <li v-for="step in round.tools" :key="step.key" class="run-tool" :class="step.status">
-              <details>
+              <details @toggle="onToolToggle(step, $event)">
                 <summary>
                   <PhImage v-if="step.name === 'generate_image'" :size="13" />
                   <PhWrench v-else :size="13" />
                   <strong>{{ step.name }}</strong>
-                  <code>{{ argsPreview(step) }}</code>
+                  <code>{{ step.argsPreview ?? argsPreview(step) }}</code>
                   <span class="run-tool-meta">
                     <em v-if="step.elapsed !== undefined">{{ formatSeconds(step.elapsed) }}</em>
                     <em v-if="step.status === 'failed'" class="run-tool-failed">失败</em>
@@ -150,8 +227,14 @@ const stopLabel = computed(() => summary.value.stopReason ? (STOP_REASON_LABELS[
                   alt="生成图片"
                   loading="lazy"
                 />
-                <pre v-if="step.arguments">{{ stringify(step.arguments) }}</pre>
-                <pre v-if="step.output">{{ prettyOutput(step) }}</pre>
+                <p v-if="loadedTools[step.key]?.loading" class="event-load-status">正在加载工具详情…</p>
+                <p v-else-if="loadedTools[step.key]?.error" class="event-load-error">
+                  加载失败：{{ loadedTools[step.key]?.error }}
+                  <button type="button" class="text-action" @click="loadToolStep(step)">重试</button>
+                </p>
+                <pre v-if="toolArguments(step)">{{ stringify(toolArguments(step)) }}</pre>
+                <pre v-if="toolOutput(step)">{{ prettyOutputText(toolOutput(step)) }}</pre>
+                <pre v-else-if="step.outputPreview">{{ step.outputPreview }}</pre>
               </details>
             </li>
           </ul>

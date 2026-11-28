@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import {
   PhArrowsClockwise,
@@ -59,6 +59,7 @@ const activeSection = ref<'model' | 'prompt' | 'tools'>('model')
 const modelConfigs = ref<any>({ chat: [], image: [], active: {} })
 const runtimeInfo = ref<any>(null)
 const configEditor = ref<ModelConfigDraft | null>(null)
+const configEditorElement = ref<HTMLElement | null>(null)
 const configProbe = ref<{ ok: boolean; models: string[]; message: string } | null>(null)
 const configBusy = ref(false)
 const configError = ref('')
@@ -155,16 +156,24 @@ async function loadModelConfigs() {
   modelConfigs.value = await api('/api/settings/model-configs')
 }
 
+function scrollToEditor() {
+  void nextTick(() => {
+    configEditorElement.value?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  })
+}
+
 function startCreate(kind: 'chat' | 'image') {
   configEditor.value = newDraft(kind)
   configProbe.value = null
   configError.value = ''
+  scrollToEditor()
 }
 
 function startEdit(entry: ModelConfigEntry) {
   configEditor.value = draftFromEntry(entry)
   configProbe.value = null
   configError.value = ''
+  scrollToEditor()
 }
 
 function cancelEdit() {
@@ -437,21 +446,33 @@ onMounted(load)
             </div>
 
             <div v-if="runtimeInfo?.runtime" class="runtime-limits">
-              <div class="tool-group-title"><div><h3>运行参数</h3><p>来自部署配置，只读；修改 deployment.toml / .env 后重启生效</p></div></div>
+              <div class="config-group-head"><div><h3>运行参数</h3><p>来自部署配置，只读；修改 deployment.toml / .env 后重启生效</p></div></div>
               <dl class="runtime-limits-grid">
                 <div><dt>推理强度</dt><dd>调查 {{ runtimeInfo.reasoning?.investigate }} · 收尾 {{ runtimeInfo.reasoning?.final }}</dd></div>
                 <div><dt>单次模型请求</dt><dd>{{ runtimeInfo.runtime.model_call_timeout }}s（收尾保留 {{ runtimeInfo.runtime.final_reserve_seconds }}s）</dd></div>
                 <div><dt>整轮预算</dt><dd>{{ runtimeInfo.runtime.timeout }}s · {{ runtimeInfo.runtime.model_limit }} 轮 · {{ runtimeInfo.runtime.query_limit }} 次查询</dd></div>
                 <div><dt>并发</dt><dd>回复 {{ runtimeInfo.runtime.concurrency }} · 生图 {{ runtimeInfo.runtime.image_concurrency }}</dd></div>
-                <div><dt>上下文预算</dt><dd>{{ runtimeInfo.runtime.context_token_budget }} tokens · 连续 {{ runtimeInfo.runtime.no_progress_batches }} 批无新证据即收尾</dd></div>
+                <div class="runtime-limit-wide"><dt>上下文预算</dt><dd>{{ runtimeInfo.runtime.context_token_budget }} tokens · 连续 {{ runtimeInfo.runtime.no_progress_batches }} 批无新证据即收尾</dd></div>
               </dl>
             </div>
-            <label v-if="defaultKeyVisible" class="full-field config-default-key">
-              <span>默认端点密钥（仅默认文字模型使用；配置自带的密钥优先）</span>
-              <input v-model="current().draft.api_key" type="password" :placeholder="current().secret?.configured ? `已配置 ····${current().secret.last_four}` : '输入新密钥'" />
-            </label>
+            <div v-if="defaultKeyVisible" class="config-default-key-block">
+              <div class="config-default-key-head">
+                <div>
+                  <h3>默认端点密钥</h3>
+                  <p>仅默认文字模型使用；配置自带的密钥优先，修改后需保存草稿或应用生效</p>
+                </div>
+                <span class="config-key" :class="{ ok: current().secret?.configured }">{{ keyLabel(current().secret) }}</span>
+              </div>
+              <input
+                v-model="current().draft.api_key"
+                class="config-default-key-input"
+                type="password"
+                aria-label="默认端点密钥"
+                :placeholder="current().secret?.configured ? `已配置 ····${current().secret.last_four}（留空保持不变）` : '输入新密钥'"
+              />
+            </div>
 
-            <div v-if="configEditor" class="config-editor">
+            <div v-if="configEditor" ref="configEditorElement" class="config-editor">
               <div class="config-editor-head">
                 <div>
                   <span class="eyebrow">{{ configEditor.id ? '编辑配置' : '新建配置' }}</span>
@@ -484,7 +505,7 @@ onMounted(load)
                       v-for="model in probeModels"
                       :key="model"
                       type="button"
-                      class="model-chip"
+                      class="probe-model-chip"
                       :class="{ selected: configEditor.model === model }"
                       @click="configEditor.model = model"
                     >{{ model }}</button>
@@ -526,7 +547,13 @@ onMounted(load)
               </div>
             </div>
 
-            <button class="outline-action" :disabled="configBusy" @click="testProvider"><PhPlugsConnected :size="16" />测试当前启用的文字模型（真实请求一次）</button>
+            <div class="model-test-bar">
+              <div>
+                <strong>连通性验证</strong>
+                <small>对当前启用的文字模型发起一次真实请求</small>
+              </div>
+              <button class="outline-action compact" :disabled="configBusy" @click="testProvider"><PhPlugsConnected :size="15" />测试文字模型</button>
+            </div>
           </div>
 
           <div v-else-if="activeSection === 'prompt'" class="settings-section prompt-section">

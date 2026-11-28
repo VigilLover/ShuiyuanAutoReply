@@ -41,7 +41,7 @@ test('failed web request reloads persisted reasoning and keeps retry text, files
       assert.ok(init?.body instanceof FormData)
       return new Response('event: stream.error\ndata: {"error":"empty answer"}\n\n')
     }
-    assert.equal(path, '/api/conversations/c')
+    assert.equal(path, '/api/conversations/c?limit=30&compact_events=1')
     return Response.json(saved)
   })
   await store.send('请总结', [file])
@@ -60,7 +60,7 @@ test('failed web request reloads persisted reasoning and keeps retry text, files
 
   fetch.mock.mockImplementation(async (path: string) => {
     if (path.endsWith('/messages/stream')) return new Response('event: message.completed\ndata: {"text":"done"}\n\n')
-    if (path === '/api/conversations/c') return Response.json(detail())
+    if (path === '/api/conversations/c?limit=30&compact_events=1') return Response.json(detail())
     return Response.json([])
   })
   await store.send(store.lastFailedMessage, store.lastFailedFiles)
@@ -83,4 +83,64 @@ test('a failed history refresh retains received reasoning and the original strea
   assert.match(store.error, /empty answer/)
   assert.equal(store.liveEvents[0].payload.text, 'saved thought')
   assert.equal(store.selected?.messages[0].status, 'failed')
+})
+
+test('web conversations support LRU instant switch, SWR refresh, abort, and loadOlder', async t => {
+  setActivePinia(createPinia())
+  const store = useConversations()
+  const aNewest: ConversationDetail = {
+    conversation: { id: 'a', channel: 'web', title: 'A', updated_at: '2026-01-02T00:00:00Z', external_id: 'a', bot_id: 'bot', persona_id: 'bot', title_custom: false },
+    messages: [{ id: 'm2', role: 'user', content: 'second', status: 'completed', attachments: [], created_at: '2026-01-02T00:00:00Z', epoch: 0 }],
+    events: [],
+    has_more: true,
+    next_cursor: '2026-01-02T00:00:00Z|m2',
+  }
+  const aOlder: ConversationDetail = {
+    ...aNewest,
+    messages: [{ id: 'm1', role: 'user', content: 'first', status: 'completed', attachments: [], created_at: '2026-01-01T00:00:00Z', epoch: 0 }],
+    has_more: false,
+    next_cursor: null,
+  }
+  const bDetail: ConversationDetail = {
+    conversation: { id: 'b', channel: 'web', title: 'B', updated_at: '2026-01-02T00:00:00Z', external_id: 'b', bot_id: 'bot', persona_id: 'bot', title_custom: false },
+    messages: [{ id: 'b1', role: 'user', content: 'hello b', status: 'completed', attachments: [], created_at: '2026-01-02T00:00:00Z', epoch: 0 }],
+    events: [],
+    has_more: false,
+    next_cursor: null,
+  }
+  let aborted = false
+  let releasePending!: () => void
+  const slowWait = new Promise<void>(resolve => { releasePending = resolve })
+
+  t.mock.method(globalThis, 'fetch', async (path: string, init?: RequestInit) => {
+    if (path.includes('before=')) {
+      assert.match(path, /compact_events=1/)
+      return Response.json(aOlder)
+    }
+    if (path.startsWith('/api/conversations/slow')) {
+      init?.signal?.addEventListener('abort', () => { aborted = true; releasePending() })
+      await slowWait
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    if (path.startsWith('/api/conversations/b')) return Response.json(bDetail)
+    return Response.json(aNewest)
+  })
+
+  await store.select('a')
+  assert.equal(store.selected?.messages.map(m => m.id).join(','), 'm2')
+  await store.loadOlder()
+  assert.equal(store.selected?.messages.map(m => m.id).join(','), 'm1,m2')
+
+  // Fast switch aborts slow inflight request without setting an error.
+  const slowPromise = store.select('slow')
+  await store.select('b')
+  await slowPromise
+  assert.equal(aborted, true)
+  assert.equal(store.error, '')
+  assert.equal(store.selected?.conversation.id, 'b')
+
+  // Returning to 'a' serves cached history immediately (selectingId stays null) and preserves older messages on SWR.
+  await store.select('a')
+  assert.equal(store.selectingId, null)
+  assert.equal(store.selected?.messages.map(m => m.id).join(','), 'm1,m2')
 })

@@ -1,3 +1,10 @@
+<script lang="ts">
+// The monitor refreshes the conversation often; re-parsing long posts on every
+// refresh is the expensive part, so reuse the HTML while content and media match.
+const MAX_RENDER_CACHE = 300
+const RENDER_CACHE = new Map<string, string>()
+</script>
+
 <script setup lang="ts">
 import { computed } from 'vue'
 import DOMPurify from 'dompurify'
@@ -161,21 +168,25 @@ function renderMarkdown() {
   })
 }
 
-// The monitor refreshes the conversation often; re-parsing long posts on every
-// refresh is the expensive part, so reuse the HTML while content and media match.
-let cacheKey = ''
-let cacheValue = ''
 const rendered = computed(() => {
   const key = [
     props.showUnreferencedAttachments ? '1' : '0',
     props.content || '',
     (props.attachments || []).map(item => `${item.artifact_id}:${item.url}:${item.width ?? ''}x${item.height ?? ''}`).join('|'),
   ].join('\u0000')
-  if (key !== cacheKey) {
-    cacheKey = key
-    cacheValue = renderMarkdown()
+  const cached = RENDER_CACHE.get(key)
+  if (cached !== undefined) {
+    RENDER_CACHE.delete(key)
+    RENDER_CACHE.set(key, cached)
+    return cached
   }
-  return cacheValue
+  const html = renderMarkdown()
+  if (RENDER_CACHE.size >= MAX_RENDER_CACHE) {
+    const oldest = RENDER_CACHE.keys().next().value
+    if (oldest !== undefined) RENDER_CACHE.delete(oldest)
+  }
+  RENDER_CACHE.set(key, html)
+  return html
 })
 
 function previewImage(event: MouseEvent) {

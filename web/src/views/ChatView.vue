@@ -27,6 +27,7 @@ import ForumConversation from '../components/ForumConversation.vue'
 import { useForumMonitor } from '../stores/forum'
 import { activeRun, mergeRun, type ForumRun } from '../forum'
 import { EVENT_CATEGORIES, eventCategory } from '../runs'
+import type { RunEvent } from '../api'
 import { useConversations } from '../stores/conversations'
 
 const store = useConversations()
@@ -86,6 +87,13 @@ const selectedEvents = computed(() => {
   return [...new Map([...saved, ...live].map(event => [event.id, event])).values()].sort((a, b) => a.id - b.id)
 })
 const filteredEvents = computed(() => traceFilter.value ? selectedEvents.value.filter(event => eventCategory(event.type) === traceFilter.value) : selectedEvents.value)
+const eventsByRun = computed(() => {
+  const grouped: Record<string, RunEvent[]> = {}
+  for (const event of store.selected?.events || []) {
+    if (event.run_id) (grouped[event.run_id] ||= []).push(event)
+  }
+  return grouped
+})
 const shellStyle = computed(() => ({ '--composer-space': `${composerSpace.value}px` }))
 const personaId = computed(() => store.selected?.conversation.persona_id || store.conversations[0]?.persona_id || 'persona')
 const personaLabel = computed(() => personaId.value.toUpperCase())
@@ -137,11 +145,7 @@ watch(input, () => nextTick(resizeComposer))
 
 async function switchChannel(channel: 'web' | 'forum') {
   forum.stop()
-  store.channel = channel
-  store.selected = null
-  await store.load()
-  if (store.channel !== channel) return
-  if (store.conversations.length) await store.select(store.conversations[0].id)
+  await store.switchChannel(channel)
   if (channel === 'forum' && store.channel === channel) void forum.start()
 }
 
@@ -260,8 +264,7 @@ function searchConversations() {
 }
 
 function eventsForMessage(runId?: string) {
-  if (!runId) return []
-  return (store.selected?.events || []).filter(event => event.run_id === runId)
+  return runId ? eventsByRun.value[runId] || [] : []
 }
 
 function eventSummary(payload: Record<string, unknown>) {
@@ -309,7 +312,7 @@ let olderTimer: number | undefined
 // Reaching the top pulls one older window and keeps the visible content in place.
 async function loadOlder() {
   const el = messagesElement.value
-  if (!el || store.channel !== 'forum' || !store.selected?.has_more || store.loadingOlder) return
+  if (!el || !store.selected?.has_more || store.loadingOlder) return
   if (el.scrollTop > 200) return
   const height = el.scrollHeight
   await store.loadOlder()
@@ -427,9 +430,9 @@ function onMessagesScroll() {
 
       <div v-else-if="activeTab === 'chat'" ref="messagesElement" class="harness-messages" @scroll.passive="onMessagesScroll">
         <div class="message-stream">
-          <p v-if="store.channel === 'forum' && store.loadingOlder" class="forum-connection" role="status">正在加载更早的记录…</p>
+          <p v-if="store.loadingOlder" class="forum-connection" role="status">正在加载更早的记录…</p>
           <p v-if="store.channel === 'forum' && forum.connection" class="forum-connection" role="status">{{ forum.connection }}</p>
-          <ForumConversation v-if="store.channel === 'forum'" :runs="forumRuns" :messages="store.selected?.messages || []" :events="selectedEvents" @preview="lightboxUrl = $event" />
+          <ForumConversation v-if="store.channel === 'forum'" :runs="forumRuns" :messages="store.selected?.messages || []" :events="selectedEvents" :conversation-id="store.selected?.conversation.id" @preview="lightboxUrl = $event" />
           <template v-else>
           <template v-for="message in store.selected?.messages || []" :key="message.id">
             <div v-if="message.role === 'system'" class="system-message">
@@ -439,6 +442,7 @@ function onMessagesScroll() {
               <RunProgress
                 v-if="message.status === 'failed' && eventsForMessage(message.run_id).length"
                 :events="eventsForMessage(message.run_id)"
+                :conversation-id="store.selected?.conversation.id"
               />
             </div>
             <article v-else class="message-entry" :class="message.role">
@@ -459,12 +463,13 @@ function onMessagesScroll() {
                 <RunProgress
                   v-if="message.role === 'assistant' && eventsForMessage(message.run_id).length"
                   :events="eventsForMessage(message.run_id)"
+                  :conversation-id="store.selected?.conversation.id"
                 />
               </div>
             </article>
           </template>
 
-          <RunProgress v-if="store.running || store.liveEvents.length" :events="store.liveEvents" :running="store.running" />
+          <RunProgress v-if="store.running || store.liveEvents.length" :events="store.liveEvents" :running="store.running" :conversation-id="store.selected?.conversation.id" />
           </template>
           <div v-if="store.error" class="request-error">
             <div><strong>请求失败</strong><p>{{ store.error }}</p></div>
@@ -486,8 +491,21 @@ function onMessagesScroll() {
           <div v-for="event in filteredEvents" :key="event.id" class="trace-table-row">
             <time>{{ new Date(event.created_at).toLocaleTimeString() }}</time>
             <span class="event-kind"><small v-if="store.channel === 'forum'">#{{ runsById[event.run_id]?.request.post_number || '历史' }} · </small>{{ event.type }}</span>
-            <PromptEvent v-if="event.type === 'model.prompt_prepared'" :payload="event.payload" />
-            <ReasoningEvent v-else-if="event.type === 'model.reasoning' && typeof event.payload.text === 'string'" :text="event.payload.text" />
+            <PromptEvent
+              v-if="event.type === 'model.prompt_prepared'"
+              :payload="event.payload"
+              :conversation-id="store.selected?.conversation.id"
+              :event-id="event.id"
+              :deferred="event.payload_deferred"
+            />
+            <ReasoningEvent
+              v-else-if="event.type === 'model.reasoning' && (typeof event.payload.text === 'string' || (event.payload_deferred && Number(event.payload.text_length) > 0))"
+              :text="typeof event.payload.text === 'string' ? event.payload.text : ''"
+              :conversation-id="store.selected?.conversation.id"
+              :event-id="event.id"
+              :deferred="event.payload_deferred"
+              :text-length="typeof event.payload.text_length === 'number' ? event.payload.text_length : undefined"
+            />
             <code v-else>{{ eventSummary(event.payload) }}</code>
           </div>
         </div>
@@ -519,7 +537,7 @@ function onMessagesScroll() {
             <input ref="fileInput" class="visually-hidden" type="file" accept="image/jpeg,image/png,image/gif,image/webp" multiple @change="chooseFiles" />
             <button class="composer-add" type="button" aria-label="添加图片" :disabled="store.running || selectedImages.length >= 20" @click="fileInput?.click()"><PhPlus :size="18" weight="bold" /></button>
             <span class="permission-chip"><PhShieldCheck :size="16" /> 小狼bot运行中ψ(｀∇´)ψ</span>
-            <span class="model-chip">DeepSeek V4 Flash Vision · {{ store.running ? '运行中' : '就绪' }}</span>
+            <span class="composer-model-chip">DeepSeek V4 Flash Vision · {{ store.running ? '运行中' : '就绪' }}</span>
             <button class="composer-send" :disabled="store.running || (!input.trim() && !selectedImages.length)" aria-label="发送消息"><PhArrowUp :size="19" weight="bold" /></button>
           </div>
         </form>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { loadEventPayload } from '../api'
 import EventDisclosure from './EventDisclosure.vue'
 
 type PromptMessage = {
@@ -13,10 +14,41 @@ type PromptMessage = {
 const props = withDefaults(defineProps<{
   payload: Record<string, unknown>
   open?: boolean
-}>(), { open: false })
+  conversationId?: string
+  eventId?: number
+  deferred?: boolean
+}>(), { open: false, deferred: false })
 
+const loadedPayload = ref<Record<string, unknown> | null>(null)
+const loading = ref(false)
+const loadError = ref('')
+
+watch(() => [props.conversationId, props.eventId], () => {
+  loadedPayload.value = null
+  loading.value = false
+  loadError.value = ''
+})
+
+async function ensureLoaded() {
+  if (!props.deferred || loadedPayload.value || loading.value || !props.conversationId || !props.eventId) return
+  loading.value = true
+  loadError.value = ''
+  try {
+    loadedPayload.value = await loadEventPayload(props.conversationId, props.eventId)
+  } catch (error) {
+    loadError.value = String(error)
+  } finally {
+    loading.value = false
+  }
+}
+
+watch(() => props.open, value => {
+  if (value) void ensureLoaded()
+}, { immediate: true })
+
+const effectivePayload = computed(() => loadedPayload.value || props.payload)
 const messages = computed<PromptMessage[]>(() =>
-  Array.isArray(props.payload.messages) ? props.payload.messages as PromptMessage[] : [],
+  Array.isArray(effectivePayload.value.messages) ? effectivePayload.value.messages as PromptMessage[] : [],
 )
 
 function roleLabel(role?: string) {
@@ -34,10 +66,16 @@ function contentText(value: unknown) {
   <EventDisclosure
     class="prompt-event"
     title="已发送给模型的提示词"
-    :metadata="`${payload.message_count || messages.length} 条消息 · ${payload.scope || 'unknown'}`"
+    :metadata="`${effectivePayload.message_count ?? messages.length} 条消息 · ${effectivePayload.scope || 'unknown'}`"
     :open="open"
+    @expand="ensureLoaded"
   >
-    <div v-if="messages.length" class="prompt-message-list">
+    <p v-if="loading" class="event-load-status">正在加载提示词…</p>
+    <p v-else-if="loadError" class="event-load-error">
+      加载失败：{{ loadError }}
+      <button type="button" class="text-action" @click="ensureLoaded">重试</button>
+    </p>
+    <div v-else-if="messages.length" class="prompt-message-list">
       <section v-for="(message, index) in messages" :key="index" class="prompt-message">
         <div class="prompt-message-role">
           <strong>{{ roleLabel(message.role) }}</strong>
@@ -47,6 +85,6 @@ function contentText(value: unknown) {
         <pre v-if="message.tool_calls" class="prompt-tool-calls">tool_calls: {{ contentText(message.tool_calls) }}</pre>
       </section>
     </div>
-    <pre v-else class="prompt-fallback">{{ contentText(payload.summary || payload) }}</pre>
+    <pre v-else class="prompt-fallback">{{ contentText(effectivePayload.summary || effectivePayload) }}</pre>
   </EventDisclosure>
 </template>

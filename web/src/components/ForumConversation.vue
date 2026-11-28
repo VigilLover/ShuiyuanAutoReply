@@ -4,7 +4,7 @@ import type { Message, RunEvent } from '../api'
 import { activeRun, forumTimeline, statusLabels, type ForumRun } from '../forum'
 import MarkdownContent from './MarkdownContent.vue'
 import RunProgress from './RunProgress.vue'
-const props = defineProps<{ runs: ForumRun[]; messages: Message[]; events: RunEvent[] }>()
+const props = defineProps<{ runs: ForumRun[]; messages: Message[]; events: RunEvent[]; conversationId?: string }>()
 const emit = defineEmits<{ preview: [url: string] }>()
 const timeline = computed(() => forumTimeline(props.runs, props.messages))
 const eventsByRun = computed(() => {
@@ -36,14 +36,14 @@ const eventsFor = (id?: string) => (id ? eventsByRun.value[id] || [] : [])
       </div>
       <p v-if="entry.run.error" class="forum-task-error">{{ entry.run.error }}</p>
       <p v-if="entry.run.status === 'needs_review'" class="forum-task-error">论坛可能已收到回复，请核实帖子后再处理。</p>
-      <RunProgress :events="eventsFor(entry.run.id)" :running="activeRun(entry.run)" :status-label="statusLabels[entry.run.status]" />
+      <RunProgress :events="eventsFor(entry.run.id)" :running="activeRun(entry.run)" :status-label="statusLabels[entry.run.status]" :conversation-id="conversationId" />
     </article>
     <template v-else>
       <article v-for="message in entry.messages" :key="message.id" class="message-entry" :class="message.role">
         <div class="message-meta"><strong>{{ message.role === 'assistant' ? 'Shuiyuan Bot' : message.role === 'system' ? '系统' : '论坛用户' }}</strong></div>
         <div class="message-content" :class="{ 'user-surface': message.role === 'user' }">
           <MarkdownContent :content="message.content" :attachments="message.attachments" @preview="emit('preview', $event)" />
-          <RunProgress v-if="message.role === 'assistant' && eventsFor(message.run_id).length" :events="eventsFor(message.run_id)" />
+          <RunProgress v-if="message.role === 'assistant' && eventsFor(message.run_id).length" :events="eventsFor(message.run_id)" :conversation-id="conversationId" />
         </div>
       </article>
     </template>

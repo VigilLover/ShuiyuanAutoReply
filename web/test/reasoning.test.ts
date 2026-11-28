@@ -7,6 +7,17 @@ import { createRenderer, h, nextTick, ref } from 'vue'
 import ts from 'typescript'
 
 const require = createRequire(import.meta.url)
+const moduleCache = new Map<string, Record<string, any>>()
+function loadTsModule(relativePath: string): Record<string, any> {
+  const cached = moduleCache.get(relativePath)
+  if (cached) return cached
+  const code = readFileSync(new URL(relativePath, import.meta.url), 'utf8')
+  const js = ts.transpileModule(code, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+  const exports: Record<string, any> = {}
+  moduleCache.set(relativePath, exports)
+  new Function('require', 'exports', js)((name: string) => require(name), exports)
+  return exports
+}
 function loadComponent(filename: string): Record<string, any> {
   const { descriptor } = parse(readFileSync(new URL(`../src/components/${filename}`, import.meta.url), 'utf8'))
   const compiled = compileScript(descriptor, { id: filename, inlineTemplate: true })
@@ -14,12 +25,14 @@ function loadComponent(filename: string): Record<string, any> {
   const exports: Record<string, any> = {}
   new Function('require', 'exports', js)((name: string) => {
     if (name === '@phosphor-icons/vue') return { PhCaretRight: () => h('svg') }
+    if (name === '../api') return loadTsModule('../src/api.ts')
     if (name.startsWith('./') && name.endsWith('.vue')) return loadComponent(name.slice(2))
     return require(name)
   }, exports)
   return exports
 }
 
+const { clearEventPayloadCache } = loadTsModule('../src/api.ts')
 const ReasoningEvent = loadComponent('ReasoningEvent.vue').default
 const PromptEvent = loadComponent('PromptEvent.vue').default
 
@@ -93,4 +106,45 @@ test('prompt disclosures preserve controlled open state and render message text 
   await nextTick()
   assert.equal(find(root, 'pre')?.text, text)
   app.unmount()
+})
+
+test('deferred reasoning and prompt payloads fetch on expand and render full text', async t => {
+  clearEventPayloadCache()
+  const fetch = t.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path === '/api/conversations/c1/events/10') {
+      return Response.json({ id: 10, run_id: 'r', type: 'model.reasoning', created_at: '', payload: { text: '完整延迟思考' } })
+    }
+    if (path === '/api/conversations/c1/events/11') {
+      return Response.json({ id: 11, run_id: 'r', type: 'model.prompt_prepared', created_at: '', payload: { scope: 'web', message_count: 1, messages: [{ role: 'human', content: '完整提示词' }] } })
+    }
+    throw new Error(`unexpected ${path}`)
+  })
+
+  const root1 = element('root')
+  const app1 = renderer.createApp({
+    render: () => h(ReasoningEvent, { conversationId: 'c1', eventId: 10, deferred: true, textLength: 6 }),
+  })
+  app1.mount(root1)
+  const reasoningDetails = find(root1, 'details')!
+  assert.ok(reasoningDetails)
+  assert.equal(fetch.mock.callCount(), 0)
+  reasoningDetails.props.onToggle({ currentTarget: { open: true } })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await nextTick()
+  assert.equal(find(root1, 'pre')?.text, '完整延迟思考')
+  app1.unmount()
+
+  const root2 = element('root')
+  const app2 = renderer.createApp({
+    render: () => h(PromptEvent, { conversationId: 'c1', eventId: 11, deferred: true, payload: { scope: 'web', message_count: 1 } }),
+  })
+  app2.mount(root2)
+  const promptDetails = find(root2, 'details')!
+  promptDetails.props.onToggle({ currentTarget: { open: true } })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await nextTick()
+  assert.equal(find(root2, 'pre')?.text, '完整提示词')
+  assert.equal(fetch.mock.callCount(), 2)
+  app2.unmount()
+  clearEventPayloadCache()
 })

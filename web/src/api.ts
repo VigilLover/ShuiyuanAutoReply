@@ -28,9 +28,55 @@ export interface Message {
   id: string; role: string; content: string; status: string; run_id?: string
   attachments: Attachment[]; created_at: string; epoch: number
 }
-export interface RunEvent { id: number; run_id: string; type: string; payload: Record<string, unknown>; created_at: string }
+export interface RunEvent { id: number; run_id: string; type: string; payload: Record<string, unknown>; created_at: string; payload_deferred?: boolean }
 export interface ConversationDetail {
   runs?: ForumRun[]; conversation: Conversation; messages: Message[]; events: RunEvent[]
   has_more?: boolean; next_cursor?: string | null; events_has_more?: boolean
 }
 export interface ConversationEvents { events: RunEvent[]; has_more: boolean; next_cursor: number | null }
+
+const EVENT_PAYLOAD_CACHE_LIMIT = 200
+const eventPayloadCache = new Map<string, Record<string, unknown>>()
+const eventPayloadInflight = new Map<string, Promise<Record<string, unknown>>>()
+
+export function isAbortError(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && 'name' in error && (error as { name?: unknown }).name === 'AbortError')
+}
+
+export async function loadEventPayload(conversationId: string, eventId: number): Promise<Record<string, unknown>> {
+  const key = `${conversationId}:${eventId}`
+  const cached = eventPayloadCache.get(key)
+  if (cached) {
+    eventPayloadCache.delete(key)
+    eventPayloadCache.set(key, cached)
+    return cached
+  }
+  const inflight = eventPayloadInflight.get(key)
+  if (inflight) return inflight
+  const request = api<RunEvent>(`/api/conversations/${conversationId}/events/${eventId}`)
+    .then(event => {
+      const payload = event.payload || {}
+      if (eventPayloadCache.size >= EVENT_PAYLOAD_CACHE_LIMIT) {
+        const oldest = eventPayloadCache.keys().next().value
+        if (oldest !== undefined) eventPayloadCache.delete(oldest)
+      }
+      eventPayloadCache.set(key, payload)
+      return payload
+    })
+    .finally(() => {
+      eventPayloadInflight.delete(key)
+    })
+  eventPayloadInflight.set(key, request)
+  return request
+}
+
+export function clearEventPayloadCache(conversationId?: string): void {
+  if (!conversationId) {
+    eventPayloadCache.clear()
+    return
+  }
+  const prefix = `${conversationId}:`
+  for (const key of Array.from(eventPayloadCache.keys())) {
+    if (key.startsWith(prefix)) eventPayloadCache.delete(key)
+  }
+}
