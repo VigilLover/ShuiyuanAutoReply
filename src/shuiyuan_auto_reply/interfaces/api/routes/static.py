@@ -37,10 +37,16 @@ def mount_static(api: FastAPI) -> None:
 
     @api.get("/", include_in_schema=False)
     async def frontend_index():
-        return FileResponse(static_dir / "index.html")
+        return FileResponse(
+            static_dir / "index.html",
+            headers={"Cache-Control": "no-cache"},
+        )
 
     @api.get("/{frontend_path:path}", include_in_schema=False)
     async def frontend_history_fallback(frontend_path: str):
         if frontend_path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not Found")
-        return FileResponse(static_dir / "index.html")
+        return FileResponse(
+            static_dir / "index.html",
+            headers={"Cache-Control": "no-cache"},
+        )

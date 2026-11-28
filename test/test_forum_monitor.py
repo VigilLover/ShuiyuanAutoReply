@@ -755,6 +755,8 @@ def test_conversation_detail_window_keeps_unlimited_default(tmp_path):
             cid, request, limit=1, before=None
         )
         assert len(page["events"]) == 1 and page["has_more"] is True
+        compact = await detail(cid, request, limit=1, before=None, compact_events=True)
+        assert len(compact["runs"]) == 1 and len(compact["messages"]) == 2
 
     asyncio.run(run())
 
