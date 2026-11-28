@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse
 from shuiyuan_auto_reply.application.scheduling import BusyError
 from shuiyuan_auto_reply.bootstrap import ApplicationContainer
 
-from .limits import RequestLimits
+from .limits import RequestLimits, SelectiveGZipMiddleware
 from .routes import (
     artifacts,
     compat,
@@ -60,6 +60,7 @@ def create_app(container_factory: ContainerFactory | None = None) -> FastAPI:
             status_code=429, content={"detail": str(exc)}, headers={"Retry-After": "5"}
         )
 
+    api.add_middleware(SelectiveGZipMiddleware)
     api.add_middleware(RequestLimits)
     api.add_middleware(
         CORSMiddleware,

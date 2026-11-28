@@ -759,3 +759,183 @@ class ManagedApiTests(unittest.TestCase):
                     json={"message": "must not publish"},
                 )
                 self.assertEqual(forbidden.status_code, 403)
+
+    def test_web_pagination_compact_events_event_fetch_batch_artifacts_and_gzip(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = SQLiteStateStore(Path(temp) / "state.sqlite3")
+            asyncio.run(store.initialize())
+
+            class InstrumentedChat(HistoryChat):
+                async def handle(self, context):
+                    await emit_event(
+                        "model.prompt_prepared",
+                        {
+                            "scope": "web",
+                            "message_count": 3,
+                            "messages": [
+                                {"role": "system", "content": "S" * 3000},
+                                {"role": "human", "content": context.request.content},
+                            ],
+                        },
+                    )
+                    await emit_event("model.started", {})
+                    await emit_event("model.reasoning", {"text": "思考" * 1200})
+                    await emit_event(
+                        "tool.started",
+                        {"name": "forum_search", "arguments": {"query": "Q" * 1500}},
+                    )
+                    await emit_event(
+                        "tool.completed",
+                        {"name": "forum_search", "output": "O" * 1500},
+                    )
+                    await emit_event(
+                        "model.completed",
+                        {
+                            "usage": {"input_tokens": 120, "output_tokens": 30},
+                            "elapsed_seconds": 1.2,
+                        },
+                    )
+                    return ReplyResult(f"reply:{context.request.content}")
+
+            service = BotService(
+                SQLiteSessionRepository(store),
+                HandlerRegistry([InstrumentedChat()]),
+                observer_factory=lambda: SQLiteExecutionObserver(store),
+            )
+            container = SimpleNamespace(
+                settings=AppSettings(),
+                state_store=store,
+                bot_service=service,
+                aclose=AsyncMock(),
+            )
+
+            async def factory():
+                return container
+
+            async def seed():
+                conv_a = await store.ensure_conversation(
+                    ConversationRef(Channel.WEB, "ext-a", "wolf_lumine", "wolf_lumine")
+                )
+                conv_b = await store.ensure_conversation(
+                    ConversationRef(Channel.WEB, "ext-b", "wolf_lumine", "wolf_lumine")
+                )
+                for idx in range(3):
+                    await service.reply(web_request("ext-a", f"turn-{idx}"))
+                await service.reply(web_request("ext-b", "other-turn"))
+
+                img = Path(temp) / "pic.png"
+                img.write_bytes(b"png")
+                await store.register_artifact(
+                    artifact_id="art-1",
+                    local_path=str(img),
+                    mime_type="image/png",
+                    byte_count=3,
+                    conversation_id=conv_a.id,
+                )
+                await store.append_message(
+                    conv_a.id, "user", "with image", attachments=("art-1",)
+                )
+                before_access = (await store.get_artifacts(["art-1"]))[
+                    "art-1"
+                ].last_accessed_at
+                return conv_a.id, conv_b.id, before_access
+
+            conv_a_id, conv_b_id, before_access = asyncio.run(seed())
+
+            with TestClient(create_app(factory)) as client:
+                # Default detail remains full for backward compatibility.
+                full = client.get(f"/api/conversations/{conv_a_id}").json()
+                self.assertFalse(any(e.get("payload_deferred") for e in full["events"]))
+
+                # Compact + windowed timeline returns latest entries and defers heavy payloads.
+                page1 = client.get(
+                    f"/api/conversations/{conv_a_id}?limit=3&compact_events=1",
+                    headers={"Accept-Encoding": "gzip"},
+                )
+                self.assertEqual(page1.status_code, 200)
+                data1 = page1.json()
+                self.assertTrue(data1["has_more"])
+                self.assertIsNotNone(data1["next_cursor"])
+                self.assertEqual(len(data1["messages"]), 3)
+                deferred = {
+                    e["type"]: e for e in data1["events"] if e.get("payload_deferred")
+                }
+                self.assertIn("model.prompt_prepared", deferred)
+                self.assertIn("model.reasoning", deferred)
+                self.assertIn("tool.started", deferred)
+                self.assertIn("tool.completed", deferred)
+                self.assertNotIn(
+                    "messages", deferred["model.prompt_prepared"]["payload"]
+                )
+                self.assertEqual(
+                    deferred["model.prompt_prepared"]["payload"]["message_count"], 3
+                )
+                self.assertGreater(
+                    deferred["model.reasoning"]["payload"]["text_length"], 1000
+                )
+                # Summary stats stay inline.
+                completed = next(
+                    e for e in data1["events"] if e["type"] == "model.completed"
+                )
+                self.assertFalse(completed.get("payload_deferred", False))
+                self.assertEqual(completed["payload"]["usage"]["input_tokens"], 120)
+
+                # On-demand single event fetch returns full payload with immutable caching.
+                prompt_id = deferred["model.prompt_prepared"]["id"]
+                ev_resp = client.get(
+                    f"/api/conversations/{conv_a_id}/events/{prompt_id}"
+                )
+                self.assertEqual(ev_resp.status_code, 200)
+                self.assertIn("immutable", ev_resp.headers["cache-control"])
+                self.assertEqual(
+                    ev_resp.json()["payload"]["messages"][0]["content"], "S" * 3000
+                )
+                # Cross-conversation access is rejected.
+                self.assertEqual(
+                    client.get(
+                        f"/api/conversations/{conv_b_id}/events/{prompt_id}"
+                    ).status_code,
+                    404,
+                )
+
+                # Batch artifact lookup did not mutate last_accessed_at.
+                after_access = asyncio.run(store.get_artifacts(["art-1"]))[
+                    "art-1"
+                ].last_accessed_at
+                self.assertEqual(after_access, before_access)
+
+                # Selective GZip skips SSE streams (both /stream endpoints and text/event-stream Accept).
+                from shuiyuan_auto_reply.interfaces.api.limits import (
+                    SelectiveGZipMiddleware,
+                )
+
+                called_direct = False
+
+                async def dummy_app(scope, receive, send):
+                    nonlocal called_direct
+                    called_direct = True
+
+                middleware = SelectiveGZipMiddleware(dummy_app)
+                asyncio.run(
+                    middleware(
+                        {
+                            "type": "http",
+                            "path": "/api/forum/events/stream",
+                            "headers": [(b"accept-encoding", b"gzip")],
+                        },
+                        AsyncMock(),
+                        AsyncMock(),
+                    )
+                )
+                self.assertTrue(called_direct)
+
+                with client.stream(
+                    "POST",
+                    f"/api/conversations/{conv_a_id}/messages/stream",
+                    json={"message": "stream-check"},
+                    headers={"Accept-Encoding": "gzip"},
+                ) as stream_resp:
+                    self.assertEqual(stream_resp.status_code, 200)
+                    self.assertNotIn("content-encoding", stream_resp.headers)
+                    body = "".join(stream_resp.iter_text())
+                    self.assertIn("message.completed", body)

@@ -1,7 +1,28 @@
-"""Enforce request size before multipart parsing, including chunked requests."""
+"""Enforce request size before multipart parsing, and compress non-SSE responses."""
 
 from starlette.exceptions import HTTPException
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import JSONResponse
+
+
+class SelectiveGZipMiddleware:
+    """Compress regular HTTP responses while leaving SSE streams unbuffered."""
+
+    def __init__(self, app, *, minimum_size: int = 500, compresslevel: int = 6):
+        self.app = app
+        self._gzip = GZipMiddleware(
+            app, minimum_size=minimum_size, compresslevel=compresslevel
+        )
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        path = scope.get("path", "")
+        headers = dict(scope.get("headers") or ())
+        accept = headers.get(b"accept", b"").decode("latin1").lower()
+        if path.endswith("/stream") or "text/event-stream" in accept:
+            return await self.app(scope, receive, send)
+        return await self._gzip(scope, receive, send)
 
 
 class RequestLimits:

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from shuiyuan_auto_reply.domain import (
@@ -108,12 +108,26 @@ async def create_conversation(payload: ConversationCreateRequest, request: Reque
     return {name: getattr(record, name) for name in record.__dataclass_fields__}
 
 
+def _serialize_event(event) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": event.id,
+        "run_id": event.run_id,
+        "type": event.event_type,
+        "payload": event.payload,
+        "created_at": event.created_at,
+    }
+    if getattr(event, "payload_deferred", False):
+        item["payload_deferred"] = True
+    return item
+
+
 @router.get("/api/conversations/{conversation_id}")
 async def get_conversation(
     conversation_id: str,
     request: Request,
     limit: int | None = None,
     before: str | None = None,
+    compact_events: bool = False,
 ):
     store = state_store(request)
     record = await _conversation_record(request, conversation_id)
@@ -121,25 +135,34 @@ async def get_conversation(
     # the newest window is read so a long topic opens immediately.
     page = (
         await store.conversation_timeline_page(
-            conversation_id, limit=limit, before=before
+            conversation_id,
+            limit=limit,
+            before=before,
+            compact_events=compact_events,
         )
         if limit is not None
         else None
     )
     if page is None:
         messages = await store.list_messages(conversation_id)
-        events = await store.list_events_for_conversation(conversation_id)
+        events = await store.list_events_for_conversation(
+            conversation_id, compact_events=compact_events
+        )
         runs = await store.list_forum_runs(conversation_id)
     else:
         messages = page["messages"]
         events = page["events"]
         runs = page["runs"]
+    artifact_ids = [
+        artifact_id for message in messages for artifact_id in message.attachments
+    ]
+    artifacts_by_id = await store.get_artifacts(artifact_ids)
     serialized_messages = []
     for message in messages:
         attachments = []
         display_content = message.content
         for artifact_id in message.attachments:
-            artifact = await store.get_artifact(artifact_id)
+            artifact = artifacts_by_id.get(artifact_id)
             if artifact and artifact.available:
                 artifact_url = f"/api/artifacts/{artifact.id}"
                 display_content = display_content.replace(
@@ -179,16 +202,7 @@ async def get_conversation(
         },
         "messages": serialized_messages,
         "runs": runs,
-        "events": [
-            {
-                "id": event.id,
-                "run_id": event.run_id,
-                "type": event.event_type,
-                "payload": event.payload,
-                "created_at": event.created_at,
-            }
-            for event in events
-        ],
+        "events": [_serialize_event(event) for event in events],
         "has_more": bool(page and page["has_more"]),
         "next_cursor": page["next_cursor"] if page else None,
         "events_has_more": bool(page and page["events_has_more"]),
@@ -201,25 +215,29 @@ async def conversation_events(
     request: Request,
     limit: int = 200,
     before: int | None = None,
+    compact_events: bool = False,
 ):
     await _conversation_record(request, conversation_id)
     page = await state_store(request).conversation_events_page(
-        conversation_id, limit=limit, before=before
+        conversation_id, limit=limit, before=before, compact_events=compact_events
     )
     return {
-        "events": [
-            {
-                "id": event.id,
-                "run_id": event.run_id,
-                "type": event.event_type,
-                "payload": event.payload,
-                "created_at": event.created_at,
-            }
-            for event in page["events"]
-        ],
+        "events": [_serialize_event(event) for event in page["events"]],
         "has_more": page["has_more"],
         "next_cursor": page["next_cursor"],
     }
+
+
+@router.get("/api/conversations/{conversation_id}/events/{event_id}")
+async def get_conversation_event(conversation_id: str, event_id: int, request: Request):
+    await _conversation_record(request, conversation_id)
+    event = await state_store(request).get_conversation_event(conversation_id, event_id)
+    if event is None:
+        raise HTTPException(status_code=404, detail="事件不存在")
+    return JSONResponse(
+        content=_serialize_event(event),
+        headers={"Cache-Control": "private, max-age=31536000, immutable"},
+    )
 
 
 @router.patch("/api/conversations/{conversation_id}")

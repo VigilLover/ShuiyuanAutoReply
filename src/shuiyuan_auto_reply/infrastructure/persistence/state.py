@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -127,6 +128,39 @@ class MessageRecord:
     created_at: str
 
 
+_COMPACT_EVENT_THRESHOLD = 1024
+
+
+def _compact_event_columns(alias: str = "e") -> str:
+    return f"""{alias}.id, {alias}.run_id, {alias}.event_type, {alias}.created_at,
+    CASE
+      WHEN {alias}.event_type = 'model.prompt_prepared' THEN json_object(
+        'scope', json_extract({alias}.payload_json, '$.scope'),
+        'message_count', COALESCE(
+          json_extract({alias}.payload_json, '$.message_count'),
+          CASE
+            WHEN json_type({alias}.payload_json, '$.messages') = 'array'
+            THEN json_array_length({alias}.payload_json, '$.messages')
+            ELSE NULL
+          END
+        )
+      )
+      WHEN {alias}.event_type = 'model.reasoning' AND LENGTH({alias}.payload_json) > {_COMPACT_EVENT_THRESHOLD} THEN json_object(
+        'text_length',
+        CASE
+          WHEN TRIM(COALESCE(json_extract({alias}.payload_json, '$.text'), '')) = '' THEN 0
+          ELSE LENGTH(json_extract({alias}.payload_json, '$.text'))
+        END
+      )
+      ELSE {alias}.payload_json
+    END AS payload_json,
+    CASE
+      WHEN {alias}.event_type = 'model.prompt_prepared' THEN 1
+      WHEN {alias}.event_type = 'model.reasoning' AND LENGTH({alias}.payload_json) > {_COMPACT_EVENT_THRESHOLD} THEN 1
+      ELSE 0
+    END AS payload_deferred"""
+
+
 @dataclass(frozen=True, slots=True)
 class RunEventRecord:
     id: int
@@ -134,6 +168,7 @@ class RunEventRecord:
     event_type: str
     payload: dict[str, Any]
     created_at: str
+    payload_deferred: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -734,13 +769,78 @@ class SQLiteStateStore:
         )
 
     @staticmethod
-    def _event(row) -> RunEventRecord:
+    def _event(row, *, payload_deferred: bool = False) -> RunEventRecord:
         return RunEventRecord(
             row["id"],
             row["run_id"],
             row["event_type"],
             json.loads(row["payload_json"]),
             row["created_at"],
+            payload_deferred=payload_deferred,
+        )
+
+    @staticmethod
+    def _compact_tool_payload(
+        event_type: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        if event_type == "tool.started":
+            args = payload.get("arguments")
+            if isinstance(args, dict):
+                preview = "  ".join(
+                    f"{k}={v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, default=str)}"
+                    for k, v in args.items()
+                )
+            elif isinstance(args, str):
+                preview = args
+            elif args is None:
+                preview = ""
+            else:
+                preview = json.dumps(args, ensure_ascii=False, default=str)
+            if len(preview) > 240:
+                preview = f"{preview[:240]}…"
+            return {
+                "name": payload.get("name", "unknown"),
+                "arguments_preview": preview,
+            }
+        output = str(payload.get("output") or "")
+        hint = None
+        try:
+            parsed = json.loads(output)
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("hint"), str):
+                    hint = parsed["hint"]
+                elif parsed.get("status") == "error" and isinstance(
+                    parsed.get("message"), str
+                ):
+                    hint = parsed["message"]
+        except ValueError:
+            pass
+        preview = output if len(output) <= 240 else f"{output[:240]}…"
+        compact: dict[str, Any] = {
+            "name": payload.get("name", "unknown"),
+            "output_preview": preview,
+        }
+        if hint:
+            compact["hint"] = hint
+        return compact
+
+    def _compact_event_record(self, row) -> RunEventRecord:
+        deferred = bool(row["payload_deferred"])
+        payload = json.loads(row["payload_json"])
+        if (
+            not deferred
+            and row["event_type"] in {"tool.started", "tool.completed", "tool.failed"}
+            and len(row["payload_json"]) > _COMPACT_EVENT_THRESHOLD
+        ):
+            payload = self._compact_tool_payload(row["event_type"], payload)
+            deferred = True
+        return RunEventRecord(
+            row["id"],
+            row["run_id"],
+            row["event_type"],
+            payload,
+            row["created_at"],
+            payload_deferred=deferred,
         )
 
     async def _timeline_messages(
@@ -764,14 +864,17 @@ class SQLiteStateStore:
         ).fetchall()
         return [self._message(row) for row in rows]
 
-    async def _events_for_runs(self, db, run_ids, *, limit: int = 200):
+    async def _events_for_runs(
+        self, db, run_ids, *, limit: int = 200, compact: bool = False
+    ):
         """Newest events of the given runs, oldest-first, plus older ones exist."""
         if not run_ids:
             return [], False
         placeholders = ",".join("?" * len(run_ids))
+        columns = _compact_event_columns("e") if compact else "e.*"
         rows = await (
             await db.execute(
-                f"""SELECT e.* FROM run_events e JOIN runs r ON r.id=e.run_id
+                f"""SELECT {columns} FROM run_events e JOIN runs r ON r.id=e.run_id
                 WHERE e.run_id IN ({placeholders}) ORDER BY e.id DESC LIMIT ?""",
                 [*run_ids, limit + 1],
             )
@@ -779,10 +882,16 @@ class SQLiteStateStore:
         has_more = len(rows) > limit
         window = list(rows[:limit])
         window.reverse()
-        return [self._event(row) for row in window], has_more
+        mapper = self._compact_event_record if compact else self._event
+        return [mapper(row) for row in window], has_more
 
     async def conversation_timeline_page(
-        self, conversation_id: str, *, limit: int = 30, before: str | None = None
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 30,
+        before: str | None = None,
+        compact_events: bool = False,
     ) -> dict[str, Any]:
         """Newest-first window of runs and standalone messages, with their events.
 
@@ -822,7 +931,15 @@ class SQLiteStateStore:
             window = rows[:limit]
             message_ids = [row["id"] for row in window if row["kind"] == "msg"]
             run_ids = [row["id"] for row in window if row["kind"] == "run"]
-            events, _ = await self._events_for_runs(db, run_ids)
+            messages = await self._timeline_messages(
+                db, conversation_id, message_ids, run_ids
+            )
+            event_run_ids = list(
+                dict.fromkeys([*run_ids, *(m.run_id for m in messages if m.run_id)])
+            )
+            events, _ = await self._events_for_runs(
+                db, event_run_ids, compact=compact_events
+            )
             total_events = (
                 await (
                     await db.execute(
@@ -833,9 +950,7 @@ class SQLiteStateStore:
                 ).fetchone()
             )["n"]
             return {
-                "messages": await self._timeline_messages(
-                    db, conversation_id, message_ids, run_ids
-                ),
+                "messages": messages,
                 "runs": await self._monitor_runs(db, ids=run_ids),
                 "events": events,
                 "has_more": has_more,
@@ -851,13 +966,19 @@ class SQLiteStateStore:
             await db.close()
 
     async def conversation_events_page(
-        self, conversation_id: str, *, limit: int = 200, before: int | None = None
+        self,
+        conversation_id: str,
+        *,
+        limit: int = 200,
+        before: int | None = None,
+        compact_events: bool = False,
     ) -> dict[str, Any]:
         """Newest-first event page for the trace view."""
         limit = max(1, min(int(limit), 500))
         db = await self._connect()
         try:
-            sql = """SELECT e.* FROM run_events e JOIN runs r ON r.id=e.run_id
+            columns = _compact_event_columns("e") if compact_events else "e.*"
+            sql = f"""SELECT {columns} FROM run_events e JOIN runs r ON r.id=e.run_id
                 WHERE r.conversation_id=?"""
             params: list[Any] = [conversation_id]
             if before is not None:
@@ -870,11 +991,29 @@ class SQLiteStateStore:
             window = list(rows[:limit])
             next_cursor = window[-1]["id"] if has_more and window else None
             window.reverse()
+            mapper = self._compact_event_record if compact_events else self._event
             return {
-                "events": [self._event(row) for row in window],
+                "events": [mapper(row) for row in window],
                 "has_more": has_more,
                 "next_cursor": next_cursor,
             }
+        finally:
+            await db.close()
+
+    async def get_conversation_event(
+        self, conversation_id: str, event_id: int
+    ) -> RunEventRecord | None:
+        db = await self._connect()
+        try:
+            row = await (
+                await db.execute(
+                    """SELECT e.* FROM run_events e
+                    JOIN runs r ON r.id=e.run_id
+                    WHERE r.conversation_id=? AND e.id=?""",
+                    (conversation_id, int(event_id)),
+                )
+            ).fetchone()
+            return self._event(row) if row else None
         finally:
             await db.close()
 
@@ -967,18 +1106,20 @@ class SQLiteStateStore:
             await db.close()
 
     async def list_events_for_conversation(
-        self, conversation_id: str
+        self, conversation_id: str, *, compact_events: bool = False
     ) -> list[RunEventRecord]:
         db = await self._connect()
         try:
+            columns = _compact_event_columns("e") if compact_events else "e.*"
             rows = await (
                 await db.execute(
-                    """SELECT e.* FROM run_events e JOIN runs r ON r.id=e.run_id
+                    f"""SELECT {columns} FROM run_events e JOIN runs r ON r.id=e.run_id
                 WHERE r.conversation_id=? ORDER BY e.id""",
                     (conversation_id,),
                 )
             ).fetchall()
-            return [self._event(row) for row in rows]
+            mapper = self._compact_event_record if compact_events else self._event
+            return [mapper(row) for row in rows]
         finally:
             await db.close()
 
@@ -1078,6 +1219,26 @@ class SQLiteStateStore:
                 (short_path, artifact_id),
             )
             await db.commit()
+        finally:
+            await db.close()
+
+    async def get_artifacts(
+        self, artifact_ids: Sequence[str]
+    ) -> dict[str, ArtifactRecord]:
+        """Batch-fetch artifact metadata without touching last_accessed_at."""
+        unique_ids = list(dict.fromkeys(artifact_ids))
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" * len(unique_ids))
+        db = await self._connect()
+        try:
+            rows = await (
+                await db.execute(
+                    f"SELECT * FROM artifacts WHERE id IN ({placeholders})",
+                    unique_ids,
+                )
+            ).fetchall()
+            return {row["id"]: ArtifactRecord(**dict(row)) for row in rows}
         finally:
             await db.close()
 
