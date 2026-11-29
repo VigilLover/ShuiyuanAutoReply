@@ -3,7 +3,9 @@ import {
   api,
   clearEventPayloadCache,
   isAbortError,
+  type ActiveModelSummary,
   type Attachment,
+  type BootstrapInfo,
   type Conversation,
   type ConversationDetail,
   type ConversationEvents,
@@ -13,8 +15,21 @@ import {
 
 const TIMELINE_PAGE = 30
 const MAX_DETAIL_CACHE = 16
+const DRAFT_PREFIX = 'shuiyuan.draft.'
 let selectionVersion = 0
 let loadVersion = 0
+
+export interface WebRunState {
+  running: boolean
+  liveEvents: RunEvent[]
+  error: string
+  lastFailedMessage: string
+  lastFailedFiles: File[]
+}
+
+function emptyRunState(): WebRunState {
+  return { running: false, liveEvents: [], error: '', lastFailedMessage: '', lastFailedFiles: [] }
+}
 
 interface ChannelCacheEntry {
   conversations: Conversation[]
@@ -28,6 +43,8 @@ interface StoreCaches {
   channels: Partial<Record<'web' | 'forum', ChannelCacheEntry>>
   selectController: AbortController | null
   loadController: AbortController | null
+  streamControllers: Map<string, AbortController>
+  userStopped: Set<string>
 }
 
 const storeCaches = new WeakMap<object, StoreCaches>()
@@ -35,7 +52,14 @@ const storeCaches = new WeakMap<object, StoreCaches>()
 function cachesFor(store: object): StoreCaches {
   let caches = storeCaches.get(store)
   if (!caches) {
-    caches = { details: new Map(), channels: {}, selectController: null, loadController: null }
+    caches = {
+      details: new Map(),
+      channels: {},
+      selectController: null,
+      loadController: null,
+      streamControllers: new Map(),
+      userStopped: new Set(),
+    }
     storeCaches.set(store, caches)
   }
   return caches
@@ -80,7 +104,7 @@ function mergeDetailSnapshot(
   preserveFailedLocal: boolean,
 ): ConversationDetail {
   const failedInputs = preserveFailedLocal && channel === 'web'
-    ? previous.messages.filter(item => item.id.startsWith('local:') && item.status === 'failed')
+    ? previous.messages.filter(item => item.id.startsWith('local:') && (item.status === 'failed' || item.status === 'stopped'))
     : []
   if (preserveFailedLocal) {
     const keptIds = new Set(failedInputs.map(item => item.id))
@@ -112,12 +136,76 @@ function revokeLocalPreviews(messages: Message[] | undefined) {
 
 export const useConversations = defineStore('conversations', {
   state: () => ({
-    channel: (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('shuiyuan.monitor.channel') === 'forum' ? 'forum' : 'web') as 'web' | 'forum', conversations: [] as Conversation[],
-    selected: null as ConversationDetail | null, loading: false, running: false,
-    error: '', liveEvents: [] as RunEvent[], search: '', hasMore: false, lastFailedMessage: '',
-    lastFailedFiles: [] as File[], loadingOlder: false, selectingId: null as string | null,
+    channel: (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('shuiyuan.monitor.channel') === 'forum' ? 'forum' : 'web') as 'web' | 'forum',
+    conversations: [] as Conversation[],
+    selected: null as ConversationDetail | null,
+    loading: false,
+    loadError: '',
+    search: '',
+    hasMore: false,
+    loadingOlder: false,
+    selectingId: null as string | null,
+    runsByConversation: {} as Record<string, WebRunState>,
+    activeModels: {
+      web: { id: 'default', name: '默认（官方 DeepSeek）', model: 'deepseek-flash' },
+      forum: { id: 'default', name: '默认（官方 DeepSeek）', model: 'deepseek-flash' },
+    } as Record<'web' | 'forum', ActiveModelSummary>,
   }),
+  getters: {
+    activeRunState(state): WebRunState | undefined {
+      const id = state.selected?.conversation.id
+      return id ? state.runsByConversation[id] : undefined
+    },
+    running(): boolean {
+      return Boolean(this.activeRunState?.running)
+    },
+    liveEvents(): RunEvent[] {
+      return this.activeRunState?.liveEvents || []
+    },
+    error(state): string {
+      const id = state.selected?.conversation.id
+      return (id ? state.runsByConversation[id]?.error : '') || state.loadError
+    },
+    lastFailedMessage(): string {
+      return this.activeRunState?.lastFailedMessage || ''
+    },
+    lastFailedFiles(): File[] {
+      return this.activeRunState?.lastFailedFiles || []
+    },
+    isConversationRunning: state => (id: string): boolean => Boolean(state.runsByConversation[id]?.running),
+  },
   actions: {
+    getDraft(conversationId: string): string {
+      try {
+        return typeof sessionStorage !== 'undefined' ? (sessionStorage.getItem(`${DRAFT_PREFIX}${conversationId}`) || '') : ''
+      } catch {
+        return ''
+      }
+    },
+    setDraft(conversationId: string, text: string): void {
+      try {
+        if (typeof sessionStorage === 'undefined') return
+        if (text) sessionStorage.setItem(`${DRAFT_PREFIX}${conversationId}`, text)
+        else sessionStorage.removeItem?.(`${DRAFT_PREFIX}${conversationId}`)
+      } catch {
+        /* ignore storage quota errors */
+      }
+    },
+    clearDraft(conversationId: string): void {
+      try {
+        if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem?.(`${DRAFT_PREFIX}${conversationId}`)
+      } catch {
+        /* ignore */
+      }
+    },
+    async loadBootstrap() {
+      try {
+        const info = await api<BootstrapInfo>('/api/bootstrap')
+        if (info.active_models) this.activeModels = info.active_models
+      } catch {
+        /* keep fallback labels */
+      }
+    },
     async load(more = false) {
       const caches = cachesFor(this)
       if (!more) {
@@ -127,7 +215,7 @@ export const useConversations = defineStore('conversations', {
       const signal = !more ? caches.loadController?.signal : undefined
       const version = ++loadVersion
       const channel = this.channel
-      this.loading = true; this.error = ''
+      this.loading = true; this.loadError = ''
       try {
         const offset = more ? this.conversations.length : 0
         const page = await api<Conversation[]>(
@@ -146,7 +234,7 @@ export const useConversations = defineStore('conversations', {
       }
       catch (error) {
         if (isAbortError(error)) return
-        if (version === loadVersion && channel === this.channel) this.error = String(error)
+        if (version === loadVersion && channel === this.channel) this.loadError = String(error)
       }
       finally { if (version === loadVersion) this.loading = false }
     },
@@ -175,7 +263,7 @@ export const useConversations = defineStore('conversations', {
       }
       catch (error) {
         if (isAbortError(error)) return
-        if (version === loadVersion && channel === this.channel) this.error = String(error)
+        if (version === loadVersion && channel === this.channel) this.loadError = String(error)
       }
     },
     async select(id: string, background = false, options: { force?: boolean } = {}) {
@@ -184,13 +272,12 @@ export const useConversations = defineStore('conversations', {
       if (!background) {
         caches.selectController?.abort()
         caches.selectController = null
-        this.error = ''
+        this.loadError = ''
       }
       const cached = !background && !options.force ? getCachedDetail(caches, id) : undefined
       if (cached) {
         if (this.selected?.conversation.id !== id) revokeLocalPreviews(this.selected?.messages)
         this.selected = cached
-        this.liveEvents = []
         this.selectingId = null
         sessionStorage.setItem('shuiyuan.monitor.selected', id)
         caches.channels[channel] = {
@@ -212,7 +299,7 @@ export const useConversations = defineStore('conversations', {
           this.selected = merged
           setCachedDetail(caches, merged)
         } catch (error) {
-          if (!isAbortError(error) && swrVersion === selectionVersion) this.error = String(error)
+          if (!isAbortError(error) && swrVersion === selectionVersion) this.loadError = String(error)
         }
         return
       }
@@ -224,7 +311,7 @@ export const useConversations = defineStore('conversations', {
       // is not already on screen.
       if (!background) {
         this.selectingId = this.selected?.conversation.id === id ? null : id
-        this.error = ''
+        this.loadError = ''
       }
       try {
         const detail = await api<ConversationDetail>(
@@ -246,7 +333,7 @@ export const useConversations = defineStore('conversations', {
           return
         }
         if (previous?.conversation.id !== id) revokeLocalPreviews(previous?.messages)
-        this.selected = detail; this.liveEvents = []
+        this.selected = detail
         setCachedDetail(caches, detail)
         if (!background) {
           sessionStorage.setItem('shuiyuan.monitor.selected', id)
@@ -259,12 +346,12 @@ export const useConversations = defineStore('conversations', {
         }
       } catch (error) {
         if (isAbortError(error)) return
-        if (version === selectionVersion) this.error = String(error)
+        if (version === selectionVersion) this.loadError = String(error)
       } finally {
         if (!background && this.selectingId === id) this.selectingId = null
       }
     },
-    async switchChannel(channel: 'web' | 'forum') {
+    async switchChannel(channel: 'web' | 'forum', targetId?: string) {
       const caches = cachesFor(this)
       const previousChannel = this.channel
       caches.channels[previousChannel] = {
@@ -278,17 +365,17 @@ export const useConversations = defineStore('conversations', {
       caches.loadController?.abort()
       caches.loadController = null
       this.channel = channel
-      this.error = ''
+      this.loadError = ''
       this.selectingId = null
       const cachedChannel = caches.channels[channel]
       if (cachedChannel) {
         this.search = cachedChannel.search
         this.conversations = cachedChannel.conversations
         this.hasMore = cachedChannel.hasMore
-        const cachedSelected = cachedChannel.selectedId ? getCachedDetail(caches, cachedChannel.selectedId) : undefined
+        const desiredId = targetId || cachedChannel.selectedId
+        const cachedSelected = desiredId ? getCachedDetail(caches, desiredId) : undefined
         if (cachedSelected) {
           this.selected = cachedSelected
-          this.liveEvents = []
           await Promise.all([
             this.refresh(),
             this.select(cachedSelected.conversation.id, true),
@@ -298,10 +385,10 @@ export const useConversations = defineStore('conversations', {
         this.selected = null
         await this.load()
         if (this.channel === channel && this.conversations.length) {
-          const targetId = cachedChannel.selectedId && this.conversations.some(item => item.id === cachedChannel.selectedId)
-            ? cachedChannel.selectedId
-            : this.conversations[0].id
-          await this.select(targetId)
+          const resolvedId = desiredId && this.conversations.some(item => item.id === desiredId)
+            ? desiredId
+            : (targetId || this.conversations[0].id)
+          await this.select(resolvedId)
         }
         return
       }
@@ -309,7 +396,9 @@ export const useConversations = defineStore('conversations', {
       this.conversations = []
       this.selected = null
       await this.load()
-      if (this.channel === channel && this.conversations.length) await this.select(this.conversations[0].id)
+      if (this.channel === channel && (targetId || this.conversations.length)) {
+        await this.select(targetId || this.conversations[0].id)
+      }
     },
     // Prepends older entries; the caller restores the scroll position afterwards.
     async loadOlder() {
@@ -334,7 +423,7 @@ export const useConversations = defineStore('conversations', {
         this.selected = updated
         setCachedDetail(cachesFor(this), updated)
       } catch (error) {
-        if (!isAbortError(error)) this.error = String(error)
+        if (!isAbortError(error)) this.loadError = String(error)
       }
       finally { this.loadingOlder = false }
     },
@@ -358,13 +447,17 @@ export const useConversations = defineStore('conversations', {
     async create() {
       const item = await api<Conversation>('/api/conversations', { method: 'POST', body: '{}' })
       await this.load(); await this.select(item.id)
+      return item
+    },
+    async renameById(id: string, title: string) {
+      await api(`/api/conversations/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) })
+      cachesFor(this).details.delete(id)
+      if (this.selected?.conversation.id === id) await this.select(id, false, { force: true })
+      await this.load()
     },
     async rename(title: string) {
       if (!this.selected) return
-      const id = this.selected.conversation.id
-      await api(`/api/conversations/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) })
-      cachesFor(this).details.delete(id)
-      await this.select(id, false, { force: true }); await this.load()
+      await this.renameById(this.selected.conversation.id, title)
     },
     async clear() {
       if (!this.selected) return
@@ -373,20 +466,37 @@ export const useConversations = defineStore('conversations', {
       cachesFor(this).details.delete(id)
       await this.select(id, false, { force: true })
     },
+    async removeById(id: string) {
+      const caches = cachesFor(this)
+      caches.userStopped.add(id)
+      caches.streamControllers.get(id)?.abort()
+      await api(`/api/conversations/${id}`, { method: 'DELETE' })
+      caches.details.delete(id)
+      delete this.runsByConversation[id]
+      this.clearDraft(id)
+      clearEventPayloadCache(id)
+      if (this.selected?.conversation.id === id) this.selected = null
+      await this.load()
+    },
     async remove() {
       if (!this.selected) return
-      const id = this.selected.conversation.id
-      await api(`/api/conversations/${id}`, { method: 'DELETE' })
-      cachesFor(this).details.delete(id)
-      clearEventPayloadCache(id)
-      this.selected = null; await this.load()
+      await this.removeById(this.selected.conversation.id)
+    },
+    stop(conversationId?: string) {
+      const id = conversationId || this.selected?.conversation.id
+      if (!id) return
+      const caches = cachesFor(this)
+      caches.userStopped.add(id)
+      caches.streamControllers.get(id)?.abort()
     },
     async send(message: string, files: File[] = []) {
       if (!this.selected || this.selected.conversation.channel !== 'web') return
       if (!message.trim() && !files.length) return
       const conversationId = this.selected.conversation.id
+      if (this.runsByConversation[conversationId]?.running) return
+
       const previousFailed = this.selected.messages.findIndex(item =>
-        item.id.startsWith('local:') && item.status === 'failed' && item.content === message,
+        item.id.startsWith('local:') && (item.status === 'failed' || item.status === 'stopped') && item.content === message,
       )
       if (previousFailed >= 0) {
         const [failed] = this.selected.messages.splice(previousFailed, 1)
@@ -410,7 +520,21 @@ export const useConversations = defineStore('conversations', {
         epoch: this.selected.conversation.context_epoch || 0,
       }
       this.selected.messages.push(pendingMessage)
-      this.running = true; this.error = ''; this.liveEvents = []
+
+      const caches = cachesFor(this)
+      caches.userStopped.delete(conversationId)
+      const controller = new AbortController()
+      caches.streamControllers.set(conversationId, controller)
+      this.runsByConversation[conversationId] = {
+        ...(this.runsByConversation[conversationId] || emptyRunState()),
+        running: true,
+        error: '',
+        liveEvents: [],
+      }
+      const runState = this.runsByConversation[conversationId]
+      this.loadError = ''
+      this.clearDraft(conversationId)
+
       try {
         let body: BodyInit
         let headers: HeadersInit | undefined
@@ -422,7 +546,7 @@ export const useConversations = defineStore('conversations', {
           body = JSON.stringify({ message }); headers = { 'Content-Type': 'application/json' }
         }
         const response = await fetch(`/api/conversations/${conversationId}/messages/stream`, {
-          method: 'POST', credentials: 'same-origin', headers, body,
+          method: 'POST', credentials: 'same-origin', headers, body, signal: controller.signal,
         })
         if (!response.ok || !response.body) throw new Error(await response.text())
         const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = ''
@@ -436,8 +560,8 @@ export const useConversations = defineStore('conversations', {
             if (raw) {
               const payload = JSON.parse(raw)
               const { event_id, run_id, created_at, ...eventPayload } = payload
-              this.liveEvents.push({
-                id: Number(event_id || this.liveEvents.length + 1),
+              runState.liveEvents.push({
+                id: Number(event_id || runState.liveEvents.length + 1),
                 run_id: String(run_id || ''),
                 type: event,
                 payload: eventPayload,
@@ -447,19 +571,36 @@ export const useConversations = defineStore('conversations', {
             }
           }
         }
-        this.lastFailedMessage = ''
-        this.lastFailedFiles = []
+        runState.lastFailedMessage = ''
+        runState.lastFailedFiles = []
+        runState.error = ''
+        runState.liveEvents = []
         pendingUrls.forEach(url => URL.revokeObjectURL(url))
-        cachesFor(this).details.delete(conversationId)
+        caches.details.delete(conversationId)
         if (this.selected?.conversation.id === conversationId) await this.select(conversationId, false, { force: true })
-        await this.load()
+        if (this.channel === 'web') await this.load()
       } catch (error) {
+        const stopped = caches.userStopped.has(conversationId) && isAbortError(error)
+        caches.userStopped.delete(conversationId)
+        if (stopped) {
+          pendingMessage.status = 'stopped'
+          runState.lastFailedMessage = message
+          runState.lastFailedFiles = files
+          runState.error = ''
+          if (this.selected?.conversation.id === conversationId) await this.select(conversationId, true)
+          return
+        }
         pendingMessage.status = 'failed'
-        this.lastFailedMessage = message
-        this.lastFailedFiles = files
+        runState.lastFailedMessage = message
+        runState.lastFailedFiles = files
         if (this.selected?.conversation.id === conversationId) await this.select(conversationId, true)
-        this.error = String(error)
-      } finally { this.running = false }
+        runState.error = String(error)
+      } finally {
+        if (caches.streamControllers.get(conversationId) === controller) {
+          caches.streamControllers.delete(conversationId)
+        }
+        runState.running = false
+      }
     },
   },
 })

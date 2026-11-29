@@ -49,7 +49,7 @@
 }
 
 @media (prefers-color-scheme: light) {
-  :root {
+  :root:not([data-theme="dark"]) {
     color-scheme: light;
     --bg: #f6f6f7;
     --sidebar: #ededf0;
@@ -82,6 +82,38 @@
   }
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f6f6f7;
+  --sidebar: #ededf0;
+  --header: #f6f6f7;
+  --panel: #ffffff;
+  --panel-soft: #f0f0f3;
+  --hover: #e7e7ec;
+  --selected: #dfe0e6;
+  --input: #ffffff;
+  --line: #dcdce2;
+  --line-strong: #c3c4cc;
+  --code: #eeeef2;
+  --shadow: #0002;
+  --text: #1c1c21;
+  --text-soft: #3b3b44;
+  --muted: #6b6b76;
+  --faint: #9a9aa5;
+  --blue: #2f63d6;
+  --blue-soft: #dfe8ff;
+  --blue-text: #2f63d6;
+  --purple: #6b4fb8;
+  --green: #1f8f55;
+  --red: #c9414c;
+  --warn: #a6701a;
+  --warn-soft: #a6701a14;
+  --warn-line: #a6701a4d;
+  --accent-button: #2f63d6;
+  --accent-button-text: #ffffff;
+  --brand-filter: none;
+}
+
 * { box-sizing: border-box; }
 svg { display: block; flex: none; }
 html, body, #app { width: 100%; min-height: 100%; margin: 0; }
@@ -104,20 +136,37 @@ button { color: inherit; cursor: pointer; @apply focus-visible:outline-2 focus-v
 .new-session { width: 100%; height: 42px; display: flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid var(--line-strong); border-radius: 11px; background: var(--selected); color: var(--text); font-size: 14px; font-weight: 600; @apply transition-all duration-200 active:scale-[.99]; }
 .new-session:hover { background: var(--line-strong); }
 .channel-switch { display: flex; gap: 22px; margin: 22px 10px 7px; }
-.channel-switch button { position: relative; padding: 7px 0; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
+.channel-switch button { position: relative; display: inline-flex; align-items: center; gap: 6px; padding: 7px 0; border: 0; background: transparent; color: var(--muted); font-size: 12px; }
 .channel-switch button.active { color: var(--text); }
 .channel-switch button.active::after { content: ""; position: absolute; right: 0; bottom: 1px; left: 0; height: 2px; border-radius: 2px; background: var(--blue); }
+.channel-badge { padding: 1px 6px; border-radius: 999px; background: var(--blue-soft); color: var(--blue-text); font: 600 10px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .sidebar-search { height: 34px; display: flex; align-items: center; gap: 8px; margin: 4px 10px 8px; border-bottom: 1px solid transparent; color: var(--faint); }
 .sidebar-search:focus-within { border-color: var(--line-strong); }
 .sidebar-search input { width: 100%; border: 0; outline: 0; background: transparent; color: var(--text-soft); font-size: 12px; }
 .sidebar-search input::placeholder { color: var(--faint); }
+.forum-filter-bar { display: flex; gap: 6px; margin: 0 10px 10px; }
+.forum-filter-bar button { padding: 4px 10px; border: 1px solid var(--line); border-radius: 999px; background: transparent; color: var(--muted); font-size: 11px; }
+.forum-filter-bar button.active { border-color: var(--blue); background: var(--blue-soft); color: var(--blue-text); }
 .session-list { min-height: 0; overflow: auto; display: flex; flex: 1; flex-direction: column; gap: 3px; padding: 0 0 16px; scrollbar-width: thin; }
-.session-item { width: 100%; min-height: 44px; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 9px 12px; border: 0; border-radius: 8px; background: transparent; text-align: left; @apply transition-colors duration-150; }
-.session-item:hover { background: var(--hover); }
-.session-item.selected { background: var(--selected); }
-.session-item span { overflow: hidden; color: var(--text-soft); font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
+.session-group-label { margin: 10px 12px 4px; color: var(--faint); font-size: 10px; font-weight: 600; letter-spacing: .04em; }
+.session-group-label:first-child { margin-top: 2px; }
+.session-row { position: relative; display: flex; align-items: center; border-radius: 8px; @apply transition-colors duration-150; }
+.session-row:hover { background: var(--hover); }
+.session-row.selected { background: var(--selected); }
+.session-item { width: 100%; min-width: 0; min-height: 42px; display: grid; flex: 1; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 9px 12px; border: 0; border-radius: 8px; background: transparent; text-align: left; }
+.session-title-wrap { min-width: 0; display: flex; align-items: center; gap: 7px; }
+.session-title-text { overflow: hidden; color: var(--text-soft); font-size: 13px; white-space: nowrap; text-overflow: ellipsis; }
+.web-running-dot { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--blue); animation: view-loading-pulse 1.2s ease-in-out infinite; }
 .session-item small { color: var(--faint); font-size: 10px; }
-.settings-link { height: 40px; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 8px; color: var(--text); text-decoration: none; font-size: 13px; @apply transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-blue-400; }
+.session-row-actions { display: none; align-items: center; gap: 2px; padding-right: 6px; }
+.session-row:hover .session-row-actions, .session-row:focus-within .session-row-actions { display: flex; }
+.session-row:hover .session-item small, .session-row:focus-within .session-item small { display: none; }
+.session-row-actions button { width: 26px; height: 26px; display: grid; place-items: center; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
+.session-row-actions button:hover { background: var(--panel); color: var(--text); }
+.session-row-actions button.danger:hover { color: var(--red); }
+.session-inline-input { width: 100%; height: 42px; padding: 0 12px; border: 1px solid var(--blue); border-radius: 8px; outline: 0; background: var(--input); color: var(--text); font-size: 13px; }
+.sidebar-footer { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.settings-link { height: 40px; flex: 1; display: flex; align-items: center; gap: 10px; padding: 0 10px; border-radius: 8px; color: var(--text); text-decoration: none; font-size: 13px; @apply transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-blue-400; }
 .settings-link:hover { background: var(--hover); }
 .empty-small { color: var(--faint); text-align: center; font-size: 12px; }
 .load-more { padding: 10px; border: 0; background: transparent; color: var(--blue); }
@@ -143,7 +192,7 @@ button { color: inherit; cursor: pointer; @apply focus-visible:outline-2 focus-v
 .session-menu button { width: 100%; display: flex; align-items: center; gap: 9px; padding: 10px 11px; border-radius: 7px; text-align: left; font-size: 12px; }
 .session-menu button:hover { background: var(--hover); }
 .session-menu .danger { color: var(--red); }
-.harness-messages { min-height: 0; overflow: auto; }
+.harness-messages { position: relative; min-height: 0; overflow: auto; }
 .message-stream { width: min(760px, calc(100% - 48px)); margin: 0 auto; padding: 28px 0 var(--composer-space, 190px); }
 .message-entry { margin-bottom: 34px; }
 .message-entry.user { width: min(76%, 720px); margin-left: auto; }
@@ -247,7 +296,16 @@ button { color: inherit; cursor: pointer; @apply focus-visible:outline-2 focus-v
 .harness-composer button { width: 36px; height: 36px; display: grid; place-items: center; border: 0; border-radius: 50%; background: var(--accent-button); color: var(--accent-button-text); }
 .harness-composer .composer-add { border: 1px solid var(--line-strong); background: var(--panel-soft); color: var(--text-soft); }
 .harness-composer .composer-send { background: var(--accent-button); color: var(--accent-button-text); }
+.harness-composer .composer-stop { background: color-mix(in srgb, var(--red) 18%, var(--panel)); color: var(--red); border: 1px solid color-mix(in srgb, var(--red) 45%, transparent); }
+.harness-composer .composer-stop:hover { background: color-mix(in srgb, var(--red) 28%, var(--panel)); }
 .harness-composer button:disabled { opacity: .34; cursor: default; }
+.message-actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; opacity: 0; transition: opacity .15s ease; }
+.message-entry:hover .message-actions, .message-entry:focus-within .message-actions { opacity: 1; }
+.message-action-btn { display: inline-flex; align-items: center; gap: 4px; padding: 3px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel-soft); color: var(--muted); font-size: 11px; }
+.message-action-btn:hover { border-color: var(--line-strong); color: var(--text); }
+.scroll-bottom-btn { position: sticky; bottom: calc(var(--composer-space, 190px) + 12px); left: 50%; transform: translateX(-50%); z-index: 6; display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--panel); color: var(--text-soft); font-size: 12px; box-shadow: 0 10px 26px var(--shadow); }
+.scroll-bottom-btn:hover { background: var(--hover); color: var(--text); }
+.unread-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--blue); }
 .readonly-dock { padding: 15px; border-radius: 14px; background: var(--panel-soft); color: var(--muted); text-align: center; pointer-events: auto; }
 .visually-hidden { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
 
@@ -301,6 +359,11 @@ button { color: inherit; cursor: pointer; @apply focus-visible:outline-2 focus-v
 .markdown-body code { padding: .15em .36em; border-radius: 5px; background: var(--panel-soft); color: var(--purple); font: .9em var(--font-mono); }
 .markdown-body pre { overflow: auto; margin: 1em 0; padding: 17px; border-radius: 11px; background: var(--code); line-height: 1.55; }
 .markdown-body pre code { padding: 0; background: transparent; color: var(--text-soft); }
+.markdown-body .code-block { margin: 1em 0; overflow: hidden; border: 1px solid var(--line); border-radius: 11px; background: var(--code); }
+.markdown-body .code-block-head { display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; border-bottom: 1px solid var(--line); background: var(--panel-soft); color: var(--muted); font: 11px var(--font-mono); }
+.markdown-body .code-copy-btn { padding: 2px 8px; border: 1px solid var(--line-strong); border-radius: 6px; background: transparent; color: var(--text-soft); font: 11px/1.4 inherit; }
+.markdown-body .code-copy-btn:hover { background: var(--hover); color: var(--text); }
+.markdown-body .code-block pre { margin: 0; border-radius: 0; }
 .markdown-body table { width: 100%; margin: 1em 0; border-collapse: collapse; font-size: .92em; }
 .markdown-body th, .markdown-body td { padding: 8px 11px; border-bottom: 1px solid var(--line); text-align: left; }
 .markdown-body th { color: var(--text); }
@@ -512,8 +575,10 @@ button { color: inherit; cursor: pointer; @apply focus-visible:outline-2 focus-v
 .mcp-toolbar { display: flex; align-items: center; justify-content: space-between; margin: -2px 0 14px; color: var(--muted); font-size: 11px; }
 .mcp-empty { padding: 25px; color: var(--faint); text-align: center; }
 .settings-footer { display: flex; align-items: center; justify-content: space-between; padding: 0 22px; border-top: 1px solid var(--line-strong); }
-.settings-footer > div { display: flex; gap: 9px; }
+.settings-footer > div { display: flex; align-items: center; gap: 9px; }
 .settings-footer .outline-action { margin: 0; }
+.settings-footer .outline-action.subtle { opacity: .72; }
+.draft-pending-pill { padding: 4px 9px; border: 1px solid var(--warn-line); border-radius: 999px; background: var(--warn-soft); color: var(--warn); font-size: 11px; }
 .text-action { padding: 8px 6px; color: var(--muted); }
 .primary-action { padding: 9px 15px; border: 0; border-radius: 8px; background: #4d70ad; color: #fff; @apply transition-all duration-150 hover:brightness-110 active:scale-[.98]; }
 
@@ -523,22 +588,28 @@ button { color: inherit; cursor: pointer; @apply focus-visible:outline-2 focus-v
 .sidebar-collapsed .brand-identity,
 .sidebar-collapsed .channel-switch,
 .sidebar-collapsed .sidebar-search,
-.sidebar-collapsed .session-item span,
+.sidebar-collapsed .forum-filter-bar,
+.sidebar-collapsed .session-group-label,
+.sidebar-collapsed .session-row-actions,
 .sidebar-collapsed .session-item small,
 .sidebar-collapsed .settings-link span { display: none; }
+.sidebar-collapsed .sidebar-footer { flex-direction: column; gap: 4px; }
+.sidebar-collapsed .session-title-wrap { display: none; }
 .sidebar-collapsed .new-session { width: 42px; margin-inline: auto; }
 .sidebar-collapsed .new-session span { display: none; }
 .sidebar-collapsed .settings-link { justify-content: center; padding-inline: 0; }
 .sidebar-collapsed .session-list { padding-left: 0; }
 .sidebar-collapsed .session-item { min-height: 38px; display: grid; grid-template-columns: 1fr; place-items: center; padding: 0; }
 .sidebar-collapsed .session-item::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
-.sidebar-collapsed .session-item.selected::before { background: var(--blue); }
+.sidebar-collapsed .session-row.selected .session-item::before { background: var(--blue); }
 
 @media (max-width: 920px) {
   .harness-shell { grid-template-columns: 72px minmax(0, 1fr); }
   .harness-sidebar { padding-inline: 10px; }
   .harness-brand { justify-content: center; padding-inline: 0; }
-  .harness-brand strong, .channel-switch, .sidebar-search, .session-item span, .session-item small, .settings-link span { display: none; }
+  .harness-brand strong, .channel-switch, .sidebar-search, .forum-filter-bar, .session-group-label, .session-row-actions, .session-item small, .settings-link span { display: none; }
+  .sidebar-footer { flex-direction: column; gap: 4px; }
+  .session-title-wrap { display: none; }
   .brand-identity { display: none; }
   .new-session { width: 42px; margin-inline: auto; }
   .new-session span { display: none; }
@@ -546,7 +617,7 @@ button { color: inherit; cursor: pointer; @apply focus-visible:outline-2 focus-v
   .session-list { padding-left: 0; }
   .session-item { min-height: 38px; display: grid; grid-template-columns: 1fr; place-items: center; padding: 0; }
   .session-item::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
-  .session-item.selected::before { background: var(--blue); }
+  .session-row.selected .session-item::before { background: var(--blue); }
   .composer-dock { left: 72px; padding-inline: max(20px, calc((100vw - 72px - 760px) / 2)); }
   .settings-window { width: calc(100vw - 32px); }
   .settings-body { grid-template-columns: 190px minmax(0, 1fr); }
@@ -557,7 +628,9 @@ button { color: inherit; cursor: pointer; @apply focus-visible:outline-2 focus-v
   body { overflow: auto; }
   .harness-shell { display: block; }
   .harness-sidebar { position: fixed; right: 0; bottom: 0; left: 0; z-index: 30; height: 58px; flex-direction: row; align-items: center; border-top: 1px solid var(--line); border-right: 0; }
-  .harness-brand, .sidebar-search, .session-list { display: none; }
+  .harness-brand, .sidebar-search, .forum-filter-bar, .session-list, .theme-toggle { display: none; }
+  .sidebar-footer { margin-left: auto; flex-direction: row; }
+  .message-actions { opacity: 1; }
   .new-session { width: 44px; flex: none; }
   .channel-switch { display: flex; margin: 0 0 0 12px; }
   .channel-switch button { font-size: 11px; }
@@ -608,7 +681,10 @@ button { color: inherit; cursor: pointer; @apply focus-visible:outline-2 focus-v
 .forum-task-status.running, .forum-task-status.publishing { color: var(--blue); }
 .forum-instruction { padding: 12px 16px; border: 1px solid var(--line); border-radius: 10px; overflow-wrap: anywhere; }
 .forum-answer { margin-top: 20px; overflow-wrap: anywhere; }
-.forum-answer > strong { display: block; margin-bottom: 8px; font-size: 12px; color: var(--muted); }
+.forum-answer-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.forum-answer-head > strong { font-size: 12px; color: var(--muted); }
+.forum-post-link { display: inline-flex; align-items: center; gap: 3px; color: var(--blue); text-decoration: none; }
+.forum-post-link:hover { text-decoration: underline; }
 .forum-task-error, .forum-connection { font-size: 12px; overflow-wrap: anywhere; }
 .forum-connection { color: var(--muted); }
 .forum-sidebar-count { color: var(--blue); }

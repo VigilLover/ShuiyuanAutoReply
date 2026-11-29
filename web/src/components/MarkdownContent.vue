@@ -141,6 +141,30 @@ function appendRemainingAttachments(document: Document, consumed: Set<string>) {
   }
 }
 
+function decorateCodeBlocks(document: Document) {
+  for (const pre of Array.from(document.querySelectorAll('pre'))) {
+    if (pre.closest('.code-block')) continue
+    const code = pre.querySelector('code')
+    if (!code) continue
+    const langClass = Array.from(code.classList).find(name => name.startsWith('language-'))
+    const lang = (langClass ? langClass.slice('language-'.length) : 'code') || 'code'
+    const wrapper = document.createElement('div')
+    wrapper.className = 'code-block'
+    const head = document.createElement('div')
+    head.className = 'code-block-head'
+    const label = document.createElement('span')
+    label.textContent = lang
+    const copy = document.createElement('button')
+    copy.type = 'button'
+    copy.className = 'code-copy-btn'
+    copy.dataset.codeCopy = '1'
+    copy.textContent = '复制'
+    head.append(label, copy)
+    pre.replaceWith(wrapper)
+    wrapper.append(head, pre)
+  }
+}
+
 function renderMarkdown() {
   const source = prepareReplyMarkdown(props.content || '')
   const parsed = marked.parse(source, {
@@ -159,10 +183,11 @@ function renderMarkdown() {
   const consumed = new Set<string>()
   localizeInlineImages(document, consumed)
   appendRemainingAttachments(document, consumed)
+  decorateCodeBlocks(document)
   return DOMPurify.sanitize(document.querySelector('#markdown-root')?.innerHTML || sanitized, {
     USE_PROFILES: { html: true },
-    ADD_TAGS: ['details', 'summary', 'cite'],
-    ADD_ATTR: ['target', 'rel', 'width', 'height', 'loading', 'decoding', 'data-preview-url', 'data-deferred-src', 'data-artifact-id'],
+    ADD_TAGS: ['details', 'summary', 'cite', 'button'],
+    ADD_ATTR: ['target', 'rel', 'width', 'height', 'loading', 'decoding', 'data-preview-url', 'data-deferred-src', 'data-artifact-id', 'data-code-copy', 'type'],
     FORBID_TAGS: ['style', 'iframe', 'object', 'embed', 'form'],
     FORBID_ATTR: ['style'],
   })
@@ -191,6 +216,19 @@ const rendered = computed(() => {
 
 function previewImage(event: MouseEvent) {
   const target = event.target as HTMLElement
+  const copyButton = target.closest<HTMLButtonElement>('[data-code-copy]')
+  if (copyButton) {
+    event.preventDefault()
+    const code = copyButton.closest('.code-block')?.querySelector('pre code')?.textContent || ''
+    void navigator.clipboard?.writeText(code).then(() => {
+      copyButton.textContent = '已复制'
+      window.setTimeout(() => { copyButton.textContent = '复制' }, 1500)
+    }).catch(() => {
+      copyButton.textContent = '复制失败'
+      window.setTimeout(() => { copyButton.textContent = '复制' }, 1500)
+    })
+    return
+  }
   const disclosure = target.closest<HTMLDetailsElement>('.search-attachment-disclosure')
   if (target.closest('summary') && disclosure) {
     for (const image of Array.from(disclosure.querySelectorAll<HTMLImageElement>('img[data-deferred-src]'))) {

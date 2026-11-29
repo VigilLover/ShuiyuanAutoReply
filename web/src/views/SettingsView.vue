@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import {
   PhArrowsClockwise,
   PhChatCircleText,
@@ -18,7 +18,8 @@ import {
   PhWarningDiamond,
   PhX,
 } from '@phosphor-icons/vue'
-import { api } from '../api'
+import { api, type BootstrapInfo } from '../api'
+import { useConversations } from '../stores/conversations'
 import {
   activeEntry,
   configPayload,
@@ -43,6 +44,9 @@ import {
   verificationNotice,
 } from '../prompt'
 
+const route = useRoute()
+const router = useRouter()
+const conversationsStore = useConversations()
 const profiles = ref<any[]>([])
 const promptPreview = ref('')
 const promptPreviewMeta = ref<any>({})
@@ -52,18 +56,23 @@ const draftSnapshots = ref<Record<string, string>>({})
 const scope = ref<'web' | 'forum'>('web')
 const status = ref('')
 const statusError = ref(false)
-const tools = ref<any[]>([])
-const mcp = ref<any>({ url: null, configured: false, connected: false, error: null, tools: [] })
+const toolsByScope = ref<Record<string, any[]>>({})
+const mcpByScope = ref<Record<string, any>>({})
+const loadedToolScopes = ref(new Set<string>())
+const loadedMcpScopes = ref(new Set<string>())
 const mcpLoading = ref(false)
 const activeSection = ref<'model' | 'prompt' | 'tools'>('model')
 const modelConfigs = ref<any>({ chat: [], image: [], active: {} })
-const runtimeInfo = ref<any>(null)
+const runtimeInfo = ref<BootstrapInfo | null>(null)
 const configEditor = ref<ModelConfigDraft | null>(null)
 const configEditorElement = ref<HTMLElement | null>(null)
 const configProbe = ref<{ ok: boolean; models: string[]; message: string } | null>(null)
 const configBusy = ref(false)
 const configError = ref('')
 const modelKinds = ['chat', 'image'] as const
+
+const tools = computed(() => toolsByScope.value[scope.value] || [])
+const mcp = computed(() => mcpByScope.value[scope.value] || { url: null, configured: false, connected: false, error: null, tools: [] })
 
 const current = () => profiles.value.find(item => item.scope === scope.value)
 const chatActive = computed(() => activeEntry('chat', scope.value, modelConfigs.value))
@@ -85,6 +94,7 @@ const promptCards = computed(() => [
   lastUsedCard(current()),
 ])
 const promptNotice = computed(() => verificationNotice(current()))
+const hasPendingDraft = computed(() => Boolean(draftDirty.value || current()?.draft_changed))
 const previewHint = computed(() => {
   const meta = promptPreviewMeta.value || {}
   return [
@@ -115,38 +125,49 @@ function countText(value: unknown) {
 }
 
 async function load() {
-  profiles.value = await api('/api/settings/profiles')
+  const [loadedProfiles, , bootstrap] = await Promise.all([
+    api<any[]>('/api/settings/profiles'),
+    loadModelConfigs(),
+    api<BootstrapInfo>('/api/bootstrap').catch(() => null),
+  ])
+  profiles.value = loadedProfiles
+  runtimeInfo.value = bootstrap
   snapshotDrafts()
-  api<any>('/api/bootstrap').then(value => { runtimeInfo.value = value }).catch(() => { runtimeInfo.value = null })
-  await loadModelConfigs()
-  await loadScopeSettings()
+  if (activeSection.value === 'tools') await ensureToolsLoaded()
 }
 
-async function loadScopeSettings() {
-  status.value = ''
-  await Promise.all([loadTools(), loadMcp()])
+async function ensureToolsLoaded() {
+  const tasks: Promise<void>[] = []
+  if (!loadedToolScopes.value.has(scope.value)) tasks.push(loadTools())
+  if (!loadedMcpScopes.value.has(scope.value)) tasks.push(loadMcp())
+  await Promise.all(tasks)
 }
 
 async function changeScope(value: 'web' | 'forum') {
   scope.value = value
+  status.value = ''
   promptPreview.value = ''
   promptView.value = 'edit'
   configEditor.value = null
   configProbe.value = null
   configError.value = ''
-  await loadScopeSettings()
+  if (activeSection.value === 'tools') await ensureToolsLoaded()
 }
 
 async function loadTools() {
-  tools.value = await api(`/api/settings/tools/${scope.value}`)
+  const target = scope.value
+  toolsByScope.value[target] = await api(`/api/settings/tools/${target}`)
+  loadedToolScopes.value.add(target)
 }
 
 async function loadMcp() {
+  const target = scope.value
   mcpLoading.value = true
   try {
-    mcp.value = await api(`/api/settings/mcp/${scope.value}`)
+    mcpByScope.value[target] = await api(`/api/settings/mcp/${target}`)
+    loadedMcpScopes.value.add(target)
   } catch (error) {
-    mcp.value = { url: null, configured: false, connected: false, error: String(error), tools: [] }
+    mcpByScope.value[target] = { url: null, configured: false, connected: false, error: String(error), tools: [] }
   } finally {
     mcpLoading.value = false
   }
@@ -253,7 +274,7 @@ async function activateConfig(entry: ModelConfigEntry, target: 'web' | 'forum' |
       `/api/settings/model-configs/${entry.id}/activate`,
       { method: 'POST', body: JSON.stringify({ scope: target }) },
     )
-    await load()
+    await Promise.all([load(), conversationsStore.loadBootstrap()])
     const where = target === 'image' ? '生图模型' : target === 'web' ? '网页对话' : '论坛自动回复'
     setStatus(
       target === 'image'
@@ -269,7 +290,9 @@ async function activateConfig(entry: ModelConfigEntry, target: 'web' | 'forum' |
 
 async function save(showStatus = true) {
   const item = current()
-  item.draft.enabled_tools = tools.value.filter(tool => tool.enabled).map(tool => tool.name)
+  if (loadedToolScopes.value.has(scope.value)) {
+    item.draft.enabled_tools = tools.value.filter(tool => tool.enabled).map(tool => tool.name)
+  }
   if (mcp.value.connected) {
     item.draft.disabled_mcp_tools = mcp.value.tools.filter((tool: any) => !tool.enabled).map((tool: any) => tool.name)
   }
@@ -284,7 +307,7 @@ async function apply() {
     await save(false)
     const result: any = await api(`/api/settings/profiles/${scope.value}/apply`, { method: 'POST' })
     setStatus(`已应用 revision ${result.active_revision}`)
-    await load()
+    await Promise.all([load(), conversationsStore.loadBootstrap()])
   } catch (error) {
     setStatus(String(error), true)
   }
@@ -348,21 +371,46 @@ function setStatus(message: string, error = false) {
   statusError.value = error
 }
 
+function closeSettings() {
+  if (route.query.settings === '1') {
+    const query = { ...route.query }
+    delete query.settings
+    void router.replace({ path: route.path, query })
+    return
+  }
+  void router.push('/')
+}
+
+function handleKeydown(event: KeyboardEvent) {
+  if (event.key === 'Escape') closeSettings()
+}
+
 watch(promptView, view => {
   if (view === 'preview') previewPrompt()
 })
 
-onMounted(load)
+watch(activeSection, value => {
+  if (value === 'tools') void ensureToolsLoaded()
+})
+
+onMounted(() => {
+  void load()
+  window.addEventListener('keydown', handleKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleKeydown)
+})
 </script>
 
 <template>
-  <main class="settings-shell">
+  <main class="settings-shell" @click.self="closeSettings">
     <div class="settings-window">
       <header class="settings-header">
         <div><h1>设置</h1><p>管理不同应用的模型、提示词与工具</p></div>
         <div class="settings-header-actions">
           <span v-if="status" class="settings-status" :class="{ failed: statusError }">{{ status }}</span>
-          <RouterLink to="/" class="close-settings" aria-label="关闭设置"><PhX :size="21" /></RouterLink>
+          <button type="button" class="close-settings" aria-label="关闭设置" @click="closeSettings"><PhX :size="21" /></button>
         </div>
       </header>
 
@@ -681,7 +729,11 @@ onMounted(load)
 
       <footer class="settings-footer">
         <button class="text-action" @click="restoreDefault"><PhArrowsClockwise :size="16" />重置整个配置</button>
-        <div><button class="outline-action" @click="save()"><PhFloppyDisk :size="16" />保存草稿</button><button class="primary-action" @click="apply"><PhRocketLaunch :size="16" />应用并热切换</button></div>
+        <div>
+          <span v-if="hasPendingDraft" class="draft-pending-pill">有未应用草稿</span>
+          <button class="outline-action" :class="{ subtle: !draftDirty }" @click="save()"><PhFloppyDisk :size="16" />保存草稿</button>
+          <button class="primary-action" @click="apply"><PhRocketLaunch :size="16" />应用并热切换</button>
+        </div>
       </footer>
     </div>
   </main>

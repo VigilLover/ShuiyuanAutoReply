@@ -10,6 +10,8 @@ const router = createRouter({
   history: createWebHistory(),
   routes: [
     { path: '/', component: ChatView },
+    { path: '/web/:id?', component: ChatView },
+    { path: '/forum/:id?', component: ChatView },
     { path: '/settings', component: SettingsView },
   ],
 })
