@@ -75,14 +75,10 @@ async def list_conversations(
     )
     counts = {}
     if channel in {None, "forum"}:
-        monitor = await store.forum_monitor()
-        counts = {
-            item["id"]: {
-                "queued_count": item["queued_count"],
-                "running_count": item["running_count"],
-            }
-            for item in monitor["conversations"]
-        }
+        forum_ids = [
+            record.id for record in records if record.channel == Channel.FORUM.value
+        ]
+        counts = await store.active_run_counts(forum_ids) if forum_ids else {}
     return [
         {
             **(
@@ -333,11 +329,16 @@ async def stream_message(conversation_id: str, request: Request):
         reply_task = asyncio.create_task(
             request.app.state.container.bot_service.reply(reply_request)
         )
+        store = state_store(request)
         last_event_id = 0
         try:
             while not reply_task.done():
-                run_events = await state_store(request).list_events_for_request(
-                    request_id
+                run_events = (
+                    await store.list_events_for_request(
+                        request_id, after_id=last_event_id
+                    )
+                    if last_event_id > 0
+                    else await store.list_events_for_request(request_id)
                 )
                 for event in run_events:
                     if event.id <= last_event_id:
@@ -353,7 +354,11 @@ async def stream_message(conversation_id: str, request: Request):
                         },
                     )
                 await asyncio.sleep(0.1)
-            run_events = await state_store(request).list_events_for_request(request_id)
+            run_events = (
+                await store.list_events_for_request(request_id, after_id=last_event_id)
+                if last_event_id > 0
+                else await store.list_events_for_request(request_id)
+            )
             for event in run_events:
                 if event.id <= last_event_id:
                     continue
