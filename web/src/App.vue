@@ -5,7 +5,7 @@ import ChatView from './views/ChatView.vue'
 import SettingsView from './views/SettingsView.vue'
 
 const route = useRoute()
-const settingsOpen = computed(() => route.path === '/settings')
+const settingsOpen = computed(() => route.path === '/settings' || route.query.settings === '1')
 </script>
 
 <template>

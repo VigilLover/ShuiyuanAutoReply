@@ -34,6 +34,15 @@ export interface ConversationDetail {
   has_more?: boolean; next_cursor?: string | null; events_has_more?: boolean
 }
 export interface ConversationEvents { events: RunEvent[]; has_more: boolean; next_cursor: number | null }
+export interface ActiveModelSummary { id: string; name: string; model: string }
+export interface BootstrapInfo {
+  app: string
+  channels: string[]
+  web_enabled: boolean
+  active_models?: Record<'web' | 'forum', ActiveModelSummary>
+  runtime?: Record<string, number>
+  reasoning?: Record<string, unknown>
+}
 
 const EVENT_PAYLOAD_CACHE_LIMIT = 200
 const eventPayloadCache = new Map<string, Record<string, unknown>>()

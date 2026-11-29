@@ -939,3 +939,91 @@ class ManagedApiTests(unittest.TestCase):
                     self.assertNotIn("content-encoding", stream_resp.headers)
                     body = "".join(stream_resp.iter_text())
                     self.assertIn("message.completed", body)
+
+                # Incremental event polling returns only events strictly after after_id.
+                all_events = asyncio.run(
+                    store.list_events_for_request(f"web:ext-a:turn-0")
+                )
+                self.assertGreaterEqual(len(all_events), 3)
+                cutoff = all_events[1].id
+                tail_events = asyncio.run(
+                    store.list_events_for_request(f"web:ext-a:turn-0", after_id=cutoff)
+                )
+                self.assertTrue(all(ev.id > cutoff for ev in tail_events))
+                self.assertEqual(
+                    [ev.id for ev in tail_events],
+                    [ev.id for ev in all_events if ev.id > cutoff],
+                )
+
+                # New SQLite indexes exist and active_run_counts aggregates per conversation.
+                import sqlite3
+
+                with sqlite3.connect(store.path) as raw_db:
+                    index_names = {
+                        row[0]
+                        for row in raw_db.execute(
+                            "SELECT name FROM sqlite_master WHERE type='index'"
+                        ).fetchall()
+                    }
+                self.assertTrue(
+                    {
+                        "idx_conversations_channel_updated",
+                        "idx_runs_conversation_started",
+                        "idx_runs_status_conversation",
+                        "idx_runs_request",
+                        "idx_events_type_id",
+                    }.issubset(index_names)
+                )
+
+                async def seed_forum_counts():
+                    forum_ref = ConversationRef(
+                        Channel.FORUM, "topic:count-check", "wolf_lumine", "wolf_lumine"
+                    )
+                    req = ReplyRequest(
+                        request_id="forum:count-1",
+                        conversation=forum_ref,
+                        actor=ActorRef(Channel.FORUM, "u1", "alice", None),
+                        content="hi",
+                        dispatch_mode=DispatchMode.AUTO,
+                    )
+                    # accept_forum_run requires forum_context, so create run directly.
+                    conv = await store.ensure_conversation(forum_ref)
+                    await store.create_run("forum:count-1", conv.id)
+                    return conv.id, await store.active_run_counts([conv.id, conv_a_id])
+
+                forum_cid, counts = asyncio.run(seed_forum_counts())
+                self.assertEqual(
+                    counts[forum_cid], {"queued_count": 0, "running_count": 1}
+                )
+                self.assertEqual(
+                    counts[conv_a_id], {"queued_count": 0, "running_count": 0}
+                )
+
+                # /api/bootstrap exposes active_models for web and forum and reflects overrides.
+                boot = client.get("/api/bootstrap").json()
+                self.assertEqual(boot["active_models"]["web"]["id"], "default")
+                self.assertEqual(boot["active_models"]["forum"]["id"], "default")
+
+                async def activate_custom():
+                    cid = await store.save_model_config(
+                        {
+                            "kind": "chat",
+                            "name": "Custom Fast",
+                            "base_url": "https://example.invalid/v1",
+                            "model": "deepseek-custom",
+                            "api_format": "chat_completions",
+                        }
+                    )
+                    await store.set_active_model_config("web", cid)
+                    return cid
+
+                custom_id = asyncio.run(activate_custom())
+                boot2 = client.get("/api/bootstrap").json()
+                self.assertEqual(
+                    boot2["active_models"]["web"],
+                    {
+                        "id": custom_id,
+                        "name": "Custom Fast",
+                        "model": "deepseek-custom",
+                    },
+                )

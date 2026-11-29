@@ -263,6 +263,11 @@ CREATE TABLE IF NOT EXISTS model_configs (
 CREATE TABLE IF NOT EXISTS model_config_active (
   scope TEXT PRIMARY KEY, config_id TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_conversations_channel_updated ON conversations(channel, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_runs_conversation_started ON runs(conversation_id, started_at, id);
+CREATE INDEX IF NOT EXISTS idx_runs_status_conversation ON runs(status, conversation_id);
+CREATE INDEX IF NOT EXISTS idx_runs_request ON runs(request_id);
+CREATE INDEX IF NOT EXISTS idx_events_type_id ON run_events(event_type, id DESC);
 """
 
 
@@ -323,6 +328,14 @@ class SQLiteStateStore:
             await db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON artifacts(sha256)"
             )
+            for statement in (
+                "CREATE INDEX IF NOT EXISTS idx_conversations_channel_updated ON conversations(channel, updated_at DESC)",
+                "CREATE INDEX IF NOT EXISTS idx_runs_conversation_started ON runs(conversation_id, started_at, id)",
+                "CREATE INDEX IF NOT EXISTS idx_runs_status_conversation ON runs(status, conversation_id)",
+                "CREATE INDEX IF NOT EXISTS idx_runs_request ON runs(request_id)",
+                "CREATE INDEX IF NOT EXISTS idx_events_type_id ON run_events(event_type, id DESC)",
+            ):
+                await db.execute(statement)
             await db.execute("UPDATE schema_version SET version=2")
             await db.commit()
         finally:
@@ -1123,16 +1136,50 @@ class SQLiteStateStore:
         finally:
             await db.close()
 
-    async def list_events_for_request(self, request_id: str) -> list[RunEventRecord]:
+    async def active_run_counts(
+        self, conversation_ids: Sequence[str]
+    ) -> dict[str, dict[str, int]]:
+        unique_ids = list(dict.fromkeys(conversation_ids))
+        if not unique_ids:
+            return {}
+        placeholders = ",".join("?" * len(unique_ids))
+        counts = {cid: {"queued_count": 0, "running_count": 0} for cid in unique_ids}
         db = await self._connect()
         try:
             rows = await (
                 await db.execute(
-                    """SELECT e.* FROM run_events e JOIN runs r ON r.id=e.run_id
-                WHERE r.request_id=? ORDER BY e.id""",
-                    (request_id,),
+                    f"""SELECT conversation_id,
+                    SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END) AS queued_count,
+                    SUM(CASE WHEN status IN ('running','publishing') THEN 1 ELSE 0 END) AS running_count
+                    FROM runs
+                    WHERE conversation_id IN ({placeholders})
+                      AND status IN ('queued','running','publishing')
+                    GROUP BY conversation_id""",
+                    unique_ids,
                 )
             ).fetchall()
+            for row in rows:
+                counts[row["conversation_id"]] = {
+                    "queued_count": int(row["queued_count"] or 0),
+                    "running_count": int(row["running_count"] or 0),
+                }
+            return counts
+        finally:
+            await db.close()
+
+    async def list_events_for_request(
+        self, request_id: str, *, after_id: int = 0
+    ) -> list[RunEventRecord]:
+        db = await self._connect()
+        try:
+            sql = """SELECT e.* FROM run_events e JOIN runs r ON r.id=e.run_id
+                WHERE r.request_id=?"""
+            params: list[Any] = [request_id]
+            if after_id > 0:
+                sql += " AND e.id > ?"
+                params.append(int(after_id))
+            sql += " ORDER BY e.id"
+            rows = await (await db.execute(sql, params)).fetchall()
             return [self._event(row) for row in rows]
         finally:
             await db.close()

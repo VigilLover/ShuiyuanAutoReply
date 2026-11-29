@@ -123,15 +123,29 @@ async def readiness(request: Request):
 
 
 @router.get("/api/bootstrap")
-async def bootstrap():
+async def bootstrap(request: Request):
     from shuiyuan_auto_reply.bootstrap.deployment import get_deployment
+
+    from .model_configs import default_model_config
 
     runtime = get_deployment().section("runtime")
     providers = AppSettings().providers
+    store = getattr(request.app.state.container, "state_store", None)
+    default_chat = default_model_config("chat")
+    active_models = {}
+    for scope in ("web", "forum"):
+        selected = await store.active_model_config(scope) if store is not None else None
+        entry = selected or default_chat
+        active_models[scope] = {
+            "id": entry["id"],
+            "name": entry["name"],
+            "model": entry["model"],
+        }
     return {
         "app": "ShuiyuanAutoReply",
         "channels": ["web", "forum"],
         "web_enabled": True,
+        "active_models": active_models,
         # Deployment-level knobs shown read-only in the settings page.
         "runtime": {
             key: runtime[key]

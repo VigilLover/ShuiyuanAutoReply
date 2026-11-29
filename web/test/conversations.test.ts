@@ -144,3 +144,53 @@ test('web conversations support LRU instant switch, SWR refresh, abort, and load
   assert.equal(store.selectingId, null)
   assert.equal(store.selected?.messages.map(m => m.id).join(','), 'm1,m2')
 })
+
+test('concurrent runs stay isolated per conversation and stop() cancels without red error', async t => {
+  setActivePinia(createPinia())
+  const store = useConversations()
+  const makeDetail = (id: string): ConversationDetail => ({
+    conversation: { id, channel: 'web', title: id, updated_at: '2026-01-02T00:00:00Z', external_id: id, bot_id: 'bot', persona_id: 'bot', title_custom: false },
+    messages: [],
+    events: [],
+  })
+  const detailA = makeDetail('a')
+  const detailB = makeDetail('b')
+  let releaseA!: () => void
+  const waitA = new Promise<void>(resolve => { releaseA = resolve })
+  let abortedA = false
+
+  t.mock.method(globalThis, 'fetch', async (path: string, init?: RequestInit) => {
+    if (path === '/api/conversations/a/messages/stream') {
+      init?.signal?.addEventListener('abort', () => { abortedA = true; releaseA() })
+      await waitA
+      throw new DOMException('Aborted', 'AbortError')
+    }
+    if (path === '/api/conversations/b/messages/stream') {
+      return new Response('event: message.completed\ndata: {"text":"done b"}\n\n')
+    }
+    if (path.startsWith('/api/conversations/a')) return Response.json(detailA)
+    if (path.startsWith('/api/conversations/b')) return Response.json(detailB)
+    return Response.json([])
+  })
+
+  await store.select('a')
+  const sendA = store.send('long task on a')
+  assert.equal(store.isConversationRunning('a'), true)
+  assert.equal(store.running, true)
+
+  // Switch to 'b' while 'a' is running and send independently on 'b'.
+  await store.select('b')
+  assert.equal(store.running, false)
+  await store.send('hello b')
+  assert.equal(store.isConversationRunning('a'), true)
+  assert.equal(store.isConversationRunning('b'), false)
+
+  // Switch back to 'a' and trigger user stop().
+  await store.select('a')
+  assert.equal(store.running, true)
+  store.stop('a')
+  await sendA
+  assert.equal(abortedA, true)
+  assert.equal(store.running, false)
+  assert.equal(store.error, '')
+})
