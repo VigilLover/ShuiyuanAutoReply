@@ -48,6 +48,7 @@ const stageLabels: Record<string, string> = {
   'model.prompt_prepared': '准备模型输入',
   'model.started': '等待模型',
   'model.reasoning': '已收到模型思考',
+  'model.web_tools': '服务端联网搜索',
   'model.completed': '模型响应完成',
   'model.failed': '模型响应无效或调用失败',
   'tool.started': '调用工具',

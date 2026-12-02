@@ -117,8 +117,7 @@ class DeepSeekResponsesLiveContracts(unittest.IsolatedAsyncioTestCase):
         response = await self.client.responses.create(
             model=_MODEL,
             input="搜索今天的公开科技新闻并用一句话回答。",
-            tools=[{"type": "web_search"}],
-            tool_choice="required",
+            tools=[{"type": "deepseek_web_search"}],
             reasoning={"effort": "high"},
             max_output_tokens=1024,
         )

@@ -30,21 +30,23 @@
 
 同一能力只暴露一个工具入口：用户查询统一为 `users`，论坛读取统一为 `forum_read`。工具 schema 里声明的论坛 `limit` 为 1–20（默认 10），超出范围返回带说明的错误；不支持分页的工具不暴露 `page` 参数。
 
-## 外部网页读取
+## 外部网页读取与联网工具
 
-`web_search` 和 `web_read` 都通过 MCP；Bot 不再维护第二份网页抓取实现。`web_search` 会先解包 MCP ContentBlock，再恢复 `title`、`url` 和 `snippet`。`web_read` 同时兼容旧版 MCP 的纯文本返回和新版结构化 envelope。
+通用网页搜索与抓取不再依赖 MCP 上的 DDGS/爬虫实现，而是按模型配置分流：
 
-`web_read(url, mode="auto", query=None, json_path=None, fields=None, max_results=20, images="none")` 是唯一网页读取入口。图片默认不加载，直接图片 URL 或页面图片只有在显式传入 `images="auto"` 时才进入视觉上下文：
+1. **默认官方 DeepSeek（`api.deepseek.com` + `deepseek-flash` 系列）**：
+   - 默认启用 DeepSeek 官方服务端联网工具 `deepseek_web_search` 与 `deepseek_read_url`（可在设置页「工具与 MCP」中手动开关，默认开启）。
+   - 网页搜索、深度思考搜索、以图搜图及用户消息内链接读取均在 DeepSeek 服务端自动闭环完成；Chat Completions 路径回传 `server_tool_calls`，Responses API 路径回传 `web_search_call`，并脱敏记录到 `model.web_tools` 执行事件。
+   - 服务端联网生效期间，独立的客户端 `web_search` 与 `web_fetch` 强制保持关闭，避免双重联网与重复计费。
 
-- `auto` 根据 Content-Type 和可解析性选择文档、JSON 或普通文本；`document` 提取 HTML 主体（article/main/body）渲染为轻量 Markdown（标题、列表、表格行、代码块、引用），去除导航、页眉页脚、侧栏、表单、Cookie／订阅弹层、评论区和隐藏节点，并返回页面 `title` 与 `published_at`（若页面声明）；`raw` 只在确需原文时使用。
-- 水源社区域名的 URL 会被 `web_read` 直接拒绝并提示改用 `forum_read`，避免无认证抓取。
-- `query` 对文档返回命中块及相邻上下文，对 JSON 集合过滤包含关键词的对象。大型接口优先组合 `json_path` 和 `fields`，避免图片 URL、SKU、库存明细等无关字段占满上下文。
-- 默认每页 8000 字符，最多 12000。`query` 命中块前后各保留两块上下文。分页以 MCP 清洗后的完整表示为基准；`next_cursor` 是绑定 URL、模式、查询和字段投影的不透明游标。继续翻页时可以重复传入相同 URL，但不能改变提取条件。
-- 每页证据包含 `ref`、`url`、`content` 和 `page_start`。同 URL 的不同页按页偏移和内容分别计入进展，最终生成阶段会保留成功读取的网页证据。
+2. **自定义模型／非默认配置（或手动关闭服务端联网时）**：
+   - 内置独立的 `web_search(query, count=10, ori_question=None, need_content=False)` 与 `web_fetch(url="", cursor=None, max_length=8000, images="none")` 两个工具，底层直接调用 DeepSeek 官方独立接口 `POST /v1/tools/search` 与 `POST /v1/tools/fetch`。
+   - 两个独立工具**默认关闭（opt-in）**，需在设置页手动勾选开启。
+   - `web_fetch` 会直接拒绝水源社区域名并提示改用 `forum_read`；对图片直链（`.png`/`.jpg`/`.gif`/`.webp`）仅在 `images="auto"` 时下载载入视觉上下文并登记为 `[图N]`；对网页正文通过 `TurnResults` 按 URL 缓存整页 Markdown，使用 `next_cursor` 翻页时直接从本轮缓存切片返回，**不二次请求 `/v1/tools/fetch`、不重复计费**。
 
-该能力仍是公网只读 HTTP(S)，不提供 Bash、认证请求头、Cookie、任意 HTTP 方法或浏览器脚本执行。
-
-`get_chuangka_menu(location="all", category="all", query=None)` 通过 MCP 读取交图、交环创咖的当前菜单。`location` 可选 `all`、`zhutu`、`huanyuan`；`category` 可选完整菜单 `all` 或冰淇淋菜单 `ice_cream`；`query` 仅按商品名过滤。输出正文只保留商品名和价格。长菜单通过绑定筛选条件的不透明 `cursor` 继续读取，并作为完整网页证据进入最终生成阶段。
+3. **MCP 专用工具**：
+   - Bot 会忽略 MCP 上遗留的一般性 `web_search`、`image_search`、`fetch_webpage_content`、`get_system_time`，仅保留域内专用工具。
+   - `get_chuangka_menu(location="all", category="all", query=None)` 仍通过 MCP 读取交图、交环创咖的当前菜单。`location` 可选 `all`、`zhutu`、`huanyuan`；`category` 可选完整菜单 `all` 或冰淇淋菜单 `ice_cream`；`query` 仅按商品名过滤。输出正文只保留商品名和价格。长菜单通过绑定筛选条件的不透明 `cursor` 继续读取，并作为完整网页证据进入最终生成阶段。
 
 ## 参考图片与生成结果
 
@@ -115,7 +117,7 @@
 
 ## 按需查看图片
 
-`forum_read` 和 `web_read` 默认使用 `images="none"`，普通读帖、网页读取和文字搜索只返回图片元信息。模型只有在确需看图时才显式传入 `images="auto"`；`forum_read` 还支持 `images="selected"` 和 `image_refs`，按引用选择图片。当前请求直接附带的图片仍自动加载；被回复楼层和普通工具结果中的图片不自动下载。显式 `image_search` 保留展示素材能力。合照使用 `users(usernames=[…], include_avatar=true)` → `generate_image(references=[…])`，不要求逐张识图。
+`forum_read` 和 `web_fetch` 默认使用 `images="none"`，普通读帖、网页抓取和文字搜索不自动加载图片。模型只有在确需看图时才显式传入 `images="auto"`；`forum_read` 还支持 `images="selected"` 和 `image_refs`，按引用选择图片。当前请求直接附带的图片仍自动加载；被回复楼层和普通工具结果中的图片不自动下载。合照使用 `users(usernames=[…], include_avatar=true)` → `generate_image(references=[…])`，不要求逐张识图。
 
 原图、secure-uploads 和头像走论坛认证路径，失败后不降级成无鉴权公开下载；`secure-uploads/original/…/<sha1>.<ext>` 与 `optimized/…_2_WxH.<ext>` 会先换算成 `upload://<base62(sha1)>.<ext>` 短地址再下载（sha1 直链需要签名，Bot 拿不到）。长边 ≤512px 且 ≤300KB 的图片以 `detail=low` 内联发送，其余经 Files API 上传并缓存 file_id 七天；只有提供商返回 400 才把内联图改走 Files API。成功字节和确定性失败在本轮共享；查看图片与准备参考图复用已下载字节。下载、上传或解析失败只记入 `image_failures`、运行事件和管理日志，不加入最终正文；图片不可用不算整轮失败，模型继续依据现有文字回答，也不据此猜测图片内容。
 

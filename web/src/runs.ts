@@ -151,6 +151,28 @@ export function groupRounds(events: RunEvent[]): Round[] {
         }
         break
       }
+      case 'model.web_tools': {
+        const calls = Array.isArray(payload.calls) ? payload.calls : []
+        if (calls.length) {
+          const round = ensureRound()
+          calls.forEach((call: any, idx: number) => {
+            const name = String(call?.name || 'deepseek_web_search')
+            const args = call?.action || (call?.queries ? { queries: call.queries } : call?.page ? { url: call.page.url } : {})
+            const outputPayload: Record<string, unknown> = {}
+            if (call?.kind) outputPayload.kind = call.kind
+            if (call?.page) outputPayload.page = call.page
+            if (Array.isArray(call?.sources) && call.sources.length) outputPayload.sources = call.sources
+            round.tools.push({
+              key: `${event.id}:${idx}`,
+              name,
+              arguments: args,
+              output: Object.keys(outputPayload).length ? JSON.stringify(outputPayload, null, 2) : '',
+              status: call?.status === 'failed' ? 'failed' : 'completed',
+            })
+          })
+        }
+        break
+      }
       case 'model.completed':
       case 'model.failed': {
         const round = ensureRound()

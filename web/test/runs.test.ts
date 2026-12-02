@@ -124,3 +124,35 @@ test('deferred reasoning and tool events preserve metadata for on-demand expansi
   assert.equal(rounds[0].tools[0].endDeferred, true)
   assert.equal(rounds[0].tools[0].hint, '重试一次')
 })
+
+test('server-side model.web_tools events attach completed steps to their round', () => {
+  const events = [
+    ev('model.prompt_prepared', { message_count: 2 }),
+    ev('model.started'),
+    ev('model.web_tools', {
+      calls: [
+        {
+          name: 'deepseek_web_search',
+          kind: 'search',
+          status: 'completed',
+          action: { type: 'search', query: 'sjtu' },
+          sources: [{ title: 'SJTU', url: 'https://www.sjtu.edu.cn' }],
+        },
+        {
+          name: 'deepseek_read_url',
+          kind: 'read_link',
+          status: 'completed',
+          page: { url: 'https://www.sjtu.edu.cn', title: 'SJTU' },
+        },
+      ],
+    }),
+    ev('model.completed', { usage: { input_tokens: 50, output_tokens: 20 } }),
+  ]
+  const rounds = groupRounds(events)
+  assert.equal(rounds.length, 1)
+  assert.equal(rounds[0].tools.length, 2)
+  assert.equal(rounds[0].tools[0].name, 'deepseek_web_search')
+  assert.equal(rounds[0].tools[0].status, 'completed')
+  assert.ok(rounds[0].tools[0].output.includes('https://www.sjtu.edu.cn'))
+  assert.equal(rounds[0].tools[1].name, 'deepseek_read_url')
+})

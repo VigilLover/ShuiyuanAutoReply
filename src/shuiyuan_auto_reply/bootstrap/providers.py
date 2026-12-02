@@ -38,6 +38,8 @@ async def apply_profile_endpoint(
             profile.get("api_format") or settings.deepseek_api_format.value
         ),
     }
+    if not settings.deepseek_search_api_key and settings.deepseek_api_key:
+        overrides["deepseek_search_api_key"] = settings.deepseek_api_key
     active = model_config
     if active is USE_ACTIVE_MODEL_CONFIG:
         active = (
@@ -74,6 +76,8 @@ class MentionProviderFactory:
         prompt_scope: PromptScope = PromptScope.FORUM,
         enabled_tools: set[str] | None = None,
         disabled_mcp_tools: set[str] | None = None,
+        deepseek_web_tools: bool | None = None,
+        enabled_web_tools: set[str] | None = None,
         state_store=None,
         system_prompt_override: str | None = None,
         prompt_profile: dict | None = None,
@@ -82,6 +86,10 @@ class MentionProviderFactory:
 
         if prompt_profile is not None:
             system_prompt_override = render_profile(prompt_profile, prompt_scope.value)
+            if deepseek_web_tools is None and "deepseek_web_tools" in prompt_profile:
+                deepseek_web_tools = prompt_profile.get("deepseek_web_tools")
+            if enabled_web_tools is None and "enabled_web_tools" in prompt_profile:
+                enabled_web_tools = set(prompt_profile.get("enabled_web_tools") or ())
         settings.validate_forum()
         model = cls._providers[settings.mention_provider](
             forum_model,
@@ -90,6 +98,8 @@ class MentionProviderFactory:
             prompt_scope=prompt_scope,
             enabled_tools=enabled_tools,
             disabled_mcp_tools=disabled_mcp_tools,
+            deepseek_web_tools=deepseek_web_tools,
+            enabled_web_tools=enabled_web_tools,
             state_store=state_store,
             system_prompt_override=system_prompt_override,
         )

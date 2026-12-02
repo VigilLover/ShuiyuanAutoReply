@@ -16,6 +16,7 @@ from shuiyuan_auto_reply.infrastructure.llm.deepseek import (
     build_chat_model,
     build_deepseek_content,
     build_deepseek_responses_content,
+    supports_deepseek_web_tools,
     tool_output_blocks,
 )
 from shuiyuan_auto_reply.shuiyuan.shuiyuan_model import ShuiyuanModel
@@ -66,6 +67,8 @@ class MentionDeepSeekModel(MentionChatModel):
         prompt_scope: PromptScope = PromptScope.FORUM,
         enabled_tools: set[str] | None = None,
         disabled_mcp_tools: set[str] | None = None,
+        deepseek_web_tools: bool | None = None,
+        enabled_web_tools: set[str] | None = None,
         state_store=None,
         system_prompt_override: str | None = None,
     ):
@@ -75,6 +78,8 @@ class MentionDeepSeekModel(MentionChatModel):
             prompt_scope=prompt_scope,
             enabled_tools=enabled_tools,
             disabled_mcp_tools=disabled_mcp_tools,
+            deepseek_web_tools=deepseek_web_tools,
+            enabled_web_tools=enabled_web_tools,
             state_store=state_store,
             system_prompt_override=system_prompt_override,
         )
@@ -88,6 +93,9 @@ class MentionDeepSeekModel(MentionChatModel):
             raise ValueError("Please set the DEEPSEEK_API_KEY environment variable.")
 
         model_name = (current.deepseek_model or "").strip() or DEEPSEEK_DEFAULT_MODEL
+        self.uses_deepseek_web_tools = supports_deepseek_web_tools(
+            current.mention_base_url, model_name
+        ) and (deepseek_web_tools is not False)
         self.llm = build_chat_model(api_key, model_name, current)
         # The final answer never plans tool calls, so it can run at its own effort.
         self.llm_final = (
@@ -225,7 +233,7 @@ class MentionDeepSeekModel(MentionChatModel):
         tool_messages = [
             m
             for m in tool_messages
-            if m.name in {"forum_read", "users", "web_read", "generate_image"}
+            if m.name in {"forum_read", "users", "web_fetch", "generate_image"}
         ]
         if not tool_messages:
             return {"image_inputs": existing}

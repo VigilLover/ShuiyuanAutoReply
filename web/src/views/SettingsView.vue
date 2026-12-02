@@ -75,6 +75,36 @@ const tools = computed(() => toolsByScope.value[scope.value] || [])
 const mcp = computed(() => mcpByScope.value[scope.value] || { url: null, configured: false, connected: false, error: null, tools: [] })
 
 const current = () => profiles.value.find(item => item.scope === scope.value)
+const webToolsMeta = computed(() => current()?.web_tools || {
+  server_supported: false,
+  server_enabled: true,
+  server_active: false,
+  server_tools: ['deepseek_web_search', 'deepseek_read_url'],
+  deepseek_key_configured: false,
+  manual_tools: [
+    { name: 'web_search', description: 'DeepSeek 官方网页搜索 API（/v1/tools/search）' },
+    { name: 'web_fetch', description: 'DeepSeek 官方网页抓取 API（/v1/tools/fetch，支持外链图片按需加载）' },
+  ],
+})
+const serverWebSupported = computed(() => Boolean(webToolsMeta.value.server_supported))
+const serverWebEnabled = computed(() => current()?.draft?.deepseek_web_tools !== false)
+const serverWebActive = computed(() => serverWebSupported.value && serverWebEnabled.value)
+const manualWebTools = computed(() => webToolsMeta.value.manual_tools || [])
+
+function isManualWebToolEnabled(name: string): boolean {
+  const list = current()?.draft?.enabled_web_tools
+  return Array.isArray(list) && list.includes(name)
+}
+
+function toggleManualWebTool(name: string, event: Event) {
+  const item = current()
+  if (!item || serverWebActive.value) return
+  const checked = (event.target as HTMLInputElement).checked
+  const list = Array.isArray(item.draft.enabled_web_tools) ? [...item.draft.enabled_web_tools] : []
+  item.draft.enabled_web_tools = checked
+    ? Array.from(new Set([...list, name]))
+    : list.filter(entry => entry !== name)
+}
 const chatActive = computed(() => activeEntry('chat', scope.value, modelConfigs.value))
 const imageActive = computed(() => activeEntry('image', 'image', modelConfigs.value))
 const probeModels = computed(() =>
@@ -274,6 +304,8 @@ async function activateConfig(entry: ModelConfigEntry, target: 'web' | 'forum' |
       `/api/settings/model-configs/${entry.id}/activate`,
       { method: 'POST', body: JSON.stringify({ scope: target }) },
     )
+    loadedToolScopes.value.clear()
+    loadedMcpScopes.value.clear()
     await Promise.all([load(), conversationsStore.loadBootstrap()])
     const where = target === 'image' ? '生图模型' : target === 'web' ? '网页对话' : '论坛自动回复'
     setStatus(
@@ -707,6 +739,46 @@ onBeforeUnmount(() => {
                   <input v-model="tool.enabled" type="checkbox" /><span class="switch"></span>
                 </label>
               </div>
+            </div>
+
+            <div class="tool-group">
+              <div class="tool-group-title">
+                <div><h3>联网搜索与网页读取</h3><p>官方 DeepSeek 默认使用服务端联网；切换其他模型时可按需手动开启独立搜索与抓取</p></div>
+                <span>{{ serverWebActive ? '服务端联网生效中' : `${manualWebTools.filter((t: any) => isManualWebToolEnabled(t.name)).length}/${manualWebTools.length} manual` }}</span>
+              </div>
+              <div class="tool-card-grid">
+                <label class="switch-card" :class="{ disabled: !serverWebSupported }" :title="serverWebSupported ? '由官方 DeepSeek 服务端自动执行搜索、深度思考搜索与链接阅读' : '当前非官方 DeepSeek 端点或不支持的模型，服务端联网不可用'">
+                  <div>
+                    <strong>DeepSeek 服务端联网工具</strong>
+                    <small>{{ serverWebSupported ? 'deepseek_web_search + deepseek_read_url' : '当前模型不支持服务端联网' }}</small>
+                  </div>
+                  <input v-model="current().draft.deepseek_web_tools" type="checkbox" :disabled="!serverWebSupported" /><span class="switch"></span>
+                </label>
+                <label
+                  v-for="wtool in manualWebTools"
+                  :key="wtool.name"
+                  class="switch-card"
+                  :class="{ disabled: serverWebActive }"
+                  :title="serverWebActive ? '已开启官方服务端联网，独立工具自动关闭以避免双重联网' : wtool.description"
+                >
+                  <div>
+                    <strong>{{ wtool.name }}</strong>
+                    <small>{{ serverWebActive ? '已由服务端联网接管' : '按需开启 · DeepSeek Search/Fetch API' }}</small>
+                  </div>
+                  <input
+                    type="checkbox"
+                    :checked="!serverWebActive && isManualWebToolEnabled(wtool.name)"
+                    :disabled="serverWebActive"
+                    @change="toggleManualWebTool(wtool.name, $event)"
+                  /><span class="switch"></span>
+                </label>
+              </div>
+              <p v-if="!serverWebActive && !webToolsMeta.deepseek_key_configured" class="web-tools-note warn">
+                未检测到官方 DEEPSEEK_API_KEY；若手动开启 web_search / web_fetch，需在环境变量或默认密钥中配置官方密钥。
+              </p>
+              <p v-else-if="serverWebActive" class="web-tools-note">
+                当前默认官方 DeepSeek 已由服务端托管联网搜索与 URL 阅读，独立 web_search / web_fetch 自动关闭。
+              </p>
             </div>
 
             <div class="tool-group mcp-group">

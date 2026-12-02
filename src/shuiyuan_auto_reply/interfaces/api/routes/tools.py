@@ -77,28 +77,6 @@ async def get_mcp_status(scope: str, request: Request):
         }
     loaded_names = {tool.name for tool in loaded_tools}
     tools = []
-    if loaded_names & {"web_search", "image_search"}:
-        allowed_kinds = set()
-        if "web_search" in loaded_names and "web_search" not in disabled:
-            allowed_kinds.update({"text", "news"})
-        if "image_search" in loaded_names and "image_search" not in disabled:
-            allowed_kinds.add("images")
-        tools.append(
-            {
-                "name": "web_search",
-                "description": "统一网页、新闻和图片搜索",
-                "enabled": bool(allowed_kinds),
-                "kinds": sorted(allowed_kinds),
-            }
-        )
-    if "fetch_webpage_content" in loaded_names:
-        tools.append(
-            {
-                "name": "web_read",
-                "description": "读取网页正文或直接图片",
-                "enabled": "fetch_webpage_content" not in disabled,
-            }
-        )
     if "get_chuangka_menu" in loaded_names:
         tools.append(
             {

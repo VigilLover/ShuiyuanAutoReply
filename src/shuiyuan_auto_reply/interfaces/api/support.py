@@ -86,4 +86,6 @@ def profile_defaults(scope: str) -> dict:
         "system_prompt": prompt,
         "enabled_tools": None,
         "disabled_mcp_tools": [],
+        "deepseek_web_tools": True,
+        "enabled_web_tools": [],
     }

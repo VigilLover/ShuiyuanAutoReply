@@ -218,6 +218,8 @@ class ApplicationContainer:
             "system_prompt": prompt,
             "enabled_tools": None,
             "disabled_mcp_tools": [],
+            "deepseek_web_tools": True,
+            "enabled_web_tools": [],
         }
 
     async def _settings_for_profile(
@@ -231,21 +233,24 @@ class ApplicationContainer:
                 else None
             )
         provider = "deepseek"
+        official_secret = (
+            await self.secret_vault.get(f"{scope}:{provider}")
+            if self.secret_vault
+            else None
+        )
+        search_key = official_secret or self.settings.providers.deepseek_api_key
         settings = replace(
             self.settings.providers,
             mention_provider=provider,
             deepseek_model=DEEPSEEK_VISION_MODEL,
+            deepseek_search_api_key=search_key,
             deepseek_api_format=DeepSeekApiFormat(
                 profile.get(
                     "api_format", self.settings.providers.deepseek_api_format.value
                 )
             ),
         )
-        secret = (
-            await self.secret_vault.get(f"{scope}:{provider}")
-            if self.secret_vault and selected_config is None
-            else None
-        )
+        secret = official_secret if selected_config is None else None
         if secret:
             settings = replace(settings, deepseek_api_key=secret)
         return await apply_profile_endpoint(

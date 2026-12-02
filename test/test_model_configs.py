@@ -748,3 +748,50 @@ def test_profile_endpoint_prefers_the_active_configuration(tmp_path):
         ).deepseek_model == ("profile-model")
 
     asyncio.run(scenario())
+
+
+def test_switching_models_preserves_official_search_key_and_toggles_web_tools(
+    runtime_api,
+):
+    default_profile = next(
+        item
+        for item in runtime_api.get("/api/settings/profiles").json()
+        if item["scope"] == "web"
+    )
+    assert default_profile["web_tools"]["server_supported"] is True
+    assert default_profile["web_tools"]["server_active"] is True
+    assert all(t["locked"] for t in default_profile["web_tools"]["manual_tools"])
+    assert runtime_model(runtime_api).uses_deepseek_web_tools is True
+
+    config_id = runtime_api.post(
+        "/api/settings/model-configs",
+        json=sample(
+            base_url="https://custom.example/v1",
+            model="qwen-max",
+            api_key="sk-custom-key",
+        ),
+    ).json()["id"]
+    activated = runtime_api.post(
+        f"/api/settings/model-configs/{config_id}/activate", json={"scope": "web"}
+    )
+    assert activated.status_code == 200, activated.text
+
+    custom_model = runtime_model(runtime_api)
+    assert custom_model.uses_deepseek_web_tools is False
+    assert custom_model.provider_settings.deepseek_api_key == "sk-custom-key"
+    assert custom_model.provider_settings.deepseek_search_api_key == "sk-default-0000"
+
+    custom_profile = next(
+        item
+        for item in runtime_api.get("/api/settings/profiles").json()
+        if item["scope"] == "web"
+    )
+    assert custom_profile["web_tools"]["server_supported"] is False
+    assert custom_profile["web_tools"]["server_active"] is False
+    assert all(not t["locked"] for t in custom_profile["web_tools"]["manual_tools"])
+
+    reverted = runtime_api.post(
+        "/api/settings/model-configs/default/activate", json={"scope": "web"}
+    )
+    assert reverted.status_code == 200, reverted.text
+    assert runtime_model(runtime_api).uses_deepseek_web_tools is True

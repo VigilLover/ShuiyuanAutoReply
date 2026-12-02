@@ -379,7 +379,7 @@ class VisionAgentNodeTests(unittest.IsolatedAsyncioTestCase):
                 ToolMessage(
                     content="result",
                     tool_call_id="call-1",
-                    name="web_read",
+                    name="web_fetch",
                     artifact=SimpleNamespace(image_urls=["https://cdn.example/a.png"]),
                 )
             ],

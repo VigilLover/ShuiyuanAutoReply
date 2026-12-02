@@ -1,6 +1,7 @@
 """Canonical model-facing tool names and one-way legacy configuration aliases."""
 
 FORUM_TOOL_NAMES = ("forum_search", "forum_read", "users")
+OPT_IN_WEB_TOOL_NAMES = ("web_search", "web_fetch")
 MODEL_TOOL_NAMES = (
     *FORUM_TOOL_NAMES,
     "generate_image",

@@ -18,7 +18,12 @@ from shuiyuan_auto_reply.features.mention.mention_deepseek_model import (
     _mk_deepseek_llm,
     build_deepseek_responses_content,
 )
-from shuiyuan_auto_reply.infrastructure.llm.deepseek import extract_reasoning_text
+from shuiyuan_auto_reply.infrastructure.llm.deepseek import (
+    DEEPSEEK_SERVER_WEB_TOOLS,
+    extract_reasoning_text,
+    extract_server_web_tool_calls,
+    supports_deepseek_web_tools,
+)
 
 
 def _settings(
@@ -162,7 +167,8 @@ class DeepSeekRequestContractTests(unittest.TestCase):
 
         payload = model._get_request_payload([HumanMessage(content="hello")])
 
-        self.assertNotIsInstance(model, DeepSeekChatOpenAI)
+        self.assertIsInstance(model, DeepSeekChatOpenAI)
+        self.assertTrue(model.use_responses_api)
         self.assertEqual(payload["reasoning"], {"effort": "high"})
         self.assertEqual(payload["max_output_tokens"], 4096)
         self.assertIn("input", payload)
@@ -409,13 +415,62 @@ class DeepSeekResponsesOutputContractTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DeepSeekToolImageContractTests(unittest.IsolatedAsyncioTestCase):
-    async def test_no_provider_native_tools_are_bound(self):
-        """DeepSeek ignores built-in Responses tools, so only functions are bound."""
+    async def test_official_deepseek_binds_server_web_tools_and_suppresses_opt_in(self):
         model = MentionDeepSeekModel.__new__(MentionDeepSeekModel)
-        model.provider_settings = SimpleNamespace(mcp_server_url=None)
+        model.provider_settings = SimpleNamespace(
+            mcp_server_url=None,
+            mention_base_url=None,
+            deepseek_api_key="sk-official",
+            deepseek_search_api_key="sk-official",
+        )
         model.enabled_tools = None
         model.disabled_mcp_tools = set()
+        model.uses_deepseek_web_tools = True
+        model.enabled_web_tools = {"web_search", "web_fetch"}
         model.state_store = SimpleNamespace(replace_tool_catalog=AsyncMock())
+        model.prompt_scope = SimpleNamespace(value="web")
+        model._load_shuiyuan_tools = MagicMock(return_value=[])
+        model.memory_model = SimpleNamespace(initialize=AsyncMock(), tools=[])
+        model.llm = _mk_deepseek_llm(
+            "sk-official",
+            DEEPSEEK_DEFAULT_MODEL,
+            _settings(DeepSeekApiFormat.RESPONSES),
+        )
+        model._build_graph = MagicMock(return_value="graph")
+
+        await model.initialize_agent()
+
+        self.assertEqual([tool.name for tool in model.tools], [])
+        self.assertEqual(
+            model.llm_with_tools.kwargs["tools"],
+            list(DEEPSEEK_SERVER_WEB_TOOLS),
+        )
+        model.state_store.replace_tool_catalog.assert_awaited_once_with("web", [])
+
+    async def test_custom_endpoint_never_binds_server_web_tools_and_supports_opt_in(
+        self,
+    ):
+        self.assertTrue(supports_deepseek_web_tools(None, "deepseek-flash"))
+        self.assertTrue(
+            supports_deepseek_web_tools("https://api.deepseek.com", "deepseek-v4-flash")
+        )
+        self.assertFalse(
+            supports_deepseek_web_tools("https://4router.example/v1", "deepseek-flash")
+        )
+        self.assertFalse(supports_deepseek_web_tools(None, "deepseek-v4-pro"))
+
+        model = MentionDeepSeekModel.__new__(MentionDeepSeekModel)
+        model.provider_settings = SimpleNamespace(
+            mcp_server_url=None,
+            mention_base_url="https://4router.example/v1",
+            deepseek_api_key="sk-custom",
+            deepseek_search_api_key="sk-official",
+        )
+        model.enabled_tools = None
+        model.disabled_mcp_tools = set()
+        model.uses_deepseek_web_tools = False
+        model.enabled_web_tools = set()
+        model.state_store = None
         model.prompt_scope = SimpleNamespace(value="web")
         model._load_shuiyuan_tools = MagicMock(return_value=[])
         model.memory_model = SimpleNamespace(initialize=AsyncMock(), tools=[])
@@ -423,11 +478,103 @@ class DeepSeekToolImageContractTests(unittest.IsolatedAsyncioTestCase):
         model._build_graph = MagicMock(return_value="graph")
 
         await model.initialize_agent()
-
         model.llm.bind_tools.assert_called_once_with([])
-        self.assertEqual(model.llm_with_tools, "bound")
-        self.assertEqual([tool.name for tool in model.tools], [])
-        model.state_store.replace_tool_catalog.assert_awaited_once_with("web", [])
+
+        model.enabled_web_tools = {"web_search", "web_fetch"}
+        model.llm = SimpleNamespace(bind_tools=MagicMock(return_value="bound-opt-in"))
+        await model.initialize_agent()
+        self.assertEqual(
+            [tool.name for tool in model.tools],
+            ["web_search", "web_fetch"],
+        )
+
+    def test_chat_completions_binds_server_tools_and_replays_server_tool_calls(self):
+        from langchain_core.tools import tool
+
+        @tool
+        def forum_search(query: str) -> str:
+            """search"""
+            return query
+
+        model = _mk_deepseek_llm(
+            "test-key",
+            DEEPSEEK_DEFAULT_MODEL,
+            _settings(DeepSeekApiFormat.CHAT_COMPLETIONS),
+        )
+        bound = model.bind_tools([forum_search, *DEEPSEEK_SERVER_WEB_TOOLS])
+        self.assertEqual(
+            [t["type"] for t in bound.kwargs["tools"]],
+            ["function", "deepseek_web_search", "deepseek_read_url"],
+        )
+        self.assertEqual(bound.kwargs["tools"][1]["name"], "deepseek_web_search")
+
+        server_calls = [
+            {
+                "id": "call_ws_1",
+                "kind": "search",
+                "queries": ["DeepSeek API"],
+                "sources": [{"title": "Docs", "url": "https://api-docs.deepseek.com"}],
+                "signature": "opaque-secret-sig",
+            }
+        ]
+        result = model._create_chat_result(
+            {
+                "id": "chat_1",
+                "model": DEEPSEEK_DEFAULT_MODEL,
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "答案",
+                            "reasoning_content": "思考过程",
+                            "server_tool_calls": server_calls,
+                            "annotations": [
+                                {
+                                    "type": "url_citation",
+                                    "url": "https://api-docs.deepseek.com",
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+        )
+        ai_msg = result.generations[0].message
+        self.assertEqual(ai_msg.additional_kwargs["server_tool_calls"], server_calls)
+        self.assertEqual(len(ai_msg.additional_kwargs["annotations"]), 1)
+
+        summaries = extract_server_web_tool_calls(ai_msg)
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["name"], "deepseek_web_search")
+        self.assertNotIn("signature", str(summaries))
+
+        payload = model._get_request_payload(
+            [HumanMessage(content="hi"), ai_msg, HumanMessage(content="next")]
+        )
+        self.assertEqual(payload["messages"][1]["reasoning_content"], "思考过程")
+        self.assertEqual(payload["messages"][1]["server_tool_calls"], server_calls)
+
+    def test_extract_server_web_tool_calls_redacts_signature_in_responses(self):
+        ai_msg = AIMessage(
+            content=[
+                {
+                    "type": "web_search_call",
+                    "id": "ws_1",
+                    "status": "completed",
+                    "kind": "read_link",
+                    "page": {"url": "https://example.com", "title": "Example"},
+                    "signature": "encrypted-page-body",
+                },
+                {"type": "output_text", "text": "done"},
+            ]
+        )
+        summaries = extract_server_web_tool_calls(ai_msg)
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0]["name"], "deepseek_read_url")
+        self.assertEqual(summaries[0]["page"]["url"], "https://example.com")
+        self.assertNotIn("encrypted-page-body", str(summaries))
 
     async def test_tool_image_replaces_matching_tool_message_not_user_message(self):
         image = _image({"type": "file", "file_id": "file_tool_1"})

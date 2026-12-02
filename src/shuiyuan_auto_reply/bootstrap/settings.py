@@ -51,6 +51,7 @@ class ProviderSettings:
     deepseek_api_key: str | None = field(
         default_factory=lambda: _value("DEEPSEEK_API_KEY")
     )
+    deepseek_search_api_key: str | None = None
     deepseek_model: str = field(
         default_factory=lambda: _text("DEEPSEEK_MENTION_MODEL", "deepseek-flash")
     )

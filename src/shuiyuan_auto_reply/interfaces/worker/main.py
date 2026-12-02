@@ -42,6 +42,8 @@ def _forum_profile_defaults(settings: AppSettings, persona: str) -> dict:
         "system_prompt": prompt,
         "enabled_tools": None,
         "disabled_mcp_tools": [],
+        "deepseek_web_tools": True,
+        "enabled_web_tools": [],
     }
 
 
@@ -50,15 +52,18 @@ async def _forum_provider_settings(
 ):
     selected_config = await store.active_model_config("forum")
     provider = "deepseek"
+    official_secret = await vault.get(f"forum:{provider}") if vault else None
+    search_key = official_secret or settings.providers.deepseek_api_key
     effective = replace(
         settings.providers,
         mention_provider=provider,
         deepseek_model=DEEPSEEK_VISION_MODEL,
+        deepseek_search_api_key=search_key,
         deepseek_api_format=DeepSeekApiFormat(
             profile.get("api_format", settings.providers.deepseek_api_format.value)
         ),
     )
-    secret = await vault.get(f"forum:{provider}") if selected_config is None else None
+    secret = official_secret if selected_config is None else None
     if secret:
         effective = replace(effective, deepseek_api_key=secret)
     return await apply_profile_endpoint(

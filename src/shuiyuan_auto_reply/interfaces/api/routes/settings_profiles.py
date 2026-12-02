@@ -10,7 +10,11 @@ from pydantic import BaseModel, Field
 
 from shuiyuan_auto_reply.bootstrap import AppSettings
 from shuiyuan_auto_reply.bootstrap.settings import DeepSeekApiFormat
-from shuiyuan_auto_reply.features.mention.tool_catalog import migrate_tool_names
+from shuiyuan_auto_reply.features.mention.tool_catalog import (
+    OPT_IN_WEB_TOOL_NAMES,
+    migrate_tool_names,
+)
+from shuiyuan_auto_reply.infrastructure.llm.deepseek import supports_deepseek_web_tools
 
 from ..support import (
     DEEPSEEK_VISION_MODEL,
@@ -38,8 +42,46 @@ class ProfileDraftRequest(BaseModel):
     additional_instructions: str = ""
     enabled_tools: list[str] | None = None
     disabled_mcp_tools: list[str] = Field(default_factory=list)
+    deepseek_web_tools: bool = True
+    enabled_web_tools: list[str] = Field(default_factory=list)
     api_key: str | None = None
     base_url: str | None = None
+
+
+def _web_tools_metadata(profile_state: dict, *, deepseek_key_configured: bool) -> dict:
+    server_supported = supports_deepseek_web_tools(
+        profile_state.get("base_url"), profile_state.get("model")
+    )
+    server_enabled = bool(profile_state.get("deepseek_web_tools", True))
+    server_active = server_supported and server_enabled
+    enabled_manual = {
+        name
+        for name in (profile_state.get("enabled_web_tools") or [])
+        if name in OPT_IN_WEB_TOOL_NAMES
+    }
+    return {
+        "server_supported": server_supported,
+        "server_enabled": server_enabled,
+        "server_active": server_active,
+        "server_tools": ["deepseek_web_search", "deepseek_read_url"],
+        "deepseek_key_configured": deepseek_key_configured,
+        "manual_tools": [
+            {
+                "name": "web_search",
+                "description": "DeepSeek 官方网页搜索 API（/v1/tools/search）",
+                "enabled": (not server_active) and ("web_search" in enabled_manual),
+                "selected": "web_search" in enabled_manual,
+                "locked": server_active,
+            },
+            {
+                "name": "web_fetch",
+                "description": "DeepSeek 官方网页抓取 API（/v1/tools/fetch，支持外链图片按需加载）",
+                "enabled": (not server_active) and ("web_fetch" in enabled_manual),
+                "selected": "web_fetch" in enabled_manual,
+                "locked": server_active,
+            },
+        ],
+    }
 
 
 @router.get("/api/settings/profiles")
@@ -72,6 +114,12 @@ async def get_profiles(request: Request):
                 "api_format", AppSettings().providers.deepseek_api_format.value
             )
             value["fallback_model"] = None
+            value.setdefault("deepseek_web_tools", True)
+            value["enabled_web_tools"] = [
+                name
+                for name in dict.fromkeys(value.get("enabled_web_tools") or [])
+                if name in OPT_IN_WEB_TOOL_NAMES
+            ]
         provider = "deepseek"
         metadata = (
             await vault.metadata(f"{profile['scope']}:{provider}")
@@ -92,6 +140,9 @@ async def get_profiles(request: Request):
                 }
             )
         profile["secret"] = metadata
+        profile["web_tools"] = _web_tools_metadata(
+            profile["draft"], deepseek_key_configured=bool(metadata.get("configured"))
+        )
     return profiles
 
 
@@ -110,6 +161,11 @@ async def save_profile(scope: str, payload: ProfileDraftRequest, request: Reques
     value["model"] = model
     value["base_url"] = normalized_base_url(payload.base_url)
     value["fallback_model"] = None
+    value["enabled_web_tools"] = [
+        name
+        for name in dict.fromkeys(payload.enabled_web_tools)
+        if name in OPT_IN_WEB_TOOL_NAMES
+    ]
     async with scope_switch_lock(request, scope):
         await state_store(request).get_profile(scope, profile_defaults(scope))
         await state_store(request).save_profile_draft(scope, value)
