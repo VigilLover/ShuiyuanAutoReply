@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCES = {
     "simplemcp": (
         "https://github.com/VigilLover/SimpleMCP-for-ShuiyuanAutoReply.git",
-        "2edbc7100842aeeb92fb3fdfa141695bb34bb7a0",
+        "0901b907ffe0d3c130ead7819a64dba89879ca15",
     ),
     "pgvector": (
         "https://github.com/pgvector/pgvector.git",
