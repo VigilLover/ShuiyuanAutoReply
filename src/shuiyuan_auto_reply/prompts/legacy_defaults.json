@@ -222,5 +222,29 @@
   "d64b9e155837b698fe09c5eec10f73d2f76123785722547b838c97f316582625": {
     "persona_id": "存档读取",
     "scope": "web"
+  },
+  "3a7bbd23b9708f7e96710ecb939ff1fc55ab05a6ed373502b9435ef2e092ff28": {
+    "persona_id": "wolf_lumine",
+    "scope": "forum"
+  },
+  "395eb961d0db0eeaeb7e9be1ec23cebd388f58d57b3acac0b50a7a57bdbfa602": {
+    "persona_id": "wolf_lumine",
+    "scope": "forum"
+  },
+  "a6e385829bd6a4312dd3b8dd04834f1ea22d1b5e17ed7d3c5b7c0d6db1be04c5": {
+    "persona_id": "存档读取",
+    "scope": "forum"
+  },
+  "f550238add6d25d530f94f4aadf6142936ce8f042402a6be8efdd2220a684a13": {
+    "persona_id": "存档读取",
+    "scope": "forum"
+  },
+  "5380a651d3b408b5bc0e7ce33d6b1242acdaa5a46ccdc7bffb83ed6888365657": {
+    "persona_id": "wolf_lumine",
+    "scope": "web"
+  },
+  "9f294a5bcc2c8867b36fb75a62b461b20c501de5a50a75f256562f922daa549e": {
+    "persona_id": "存档读取",
+    "scope": "web"
   }
 }

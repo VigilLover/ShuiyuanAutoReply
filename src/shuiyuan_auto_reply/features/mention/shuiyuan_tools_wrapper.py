@@ -186,7 +186,8 @@ class ShuiyuanToolsWrapper:
     ) -> dict:
         """搜索水源社区的帖子或话题。
 
-        何时用：需要找到讨论某件事的帖子、某人说过的话，或按时间范围回顾时。
+        何时用：仅在需要查找水源社区站内帖子、话题、某位站内用户说过的话，或按时间范围回顾站内讨论时使用。
+        何时不用：不要用于一般性知识、新闻、百科、公开网页或非水源话题的查询；此类信息请直接回答或使用联网搜索。
         参数要点：query 支持 Discourse 语法（`in:title`、`@用户名`、`#分类`）；
         topic_id 限定在一个话题内；username 限定作者；after_date/before_date 用
         YYYY-MM-DD；kind="topics" 只找话题标题；sort 默认按相关度。
