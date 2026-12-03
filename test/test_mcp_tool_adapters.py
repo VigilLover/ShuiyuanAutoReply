@@ -121,7 +121,7 @@ def test_web_fetch_direct_image_is_loaded_only_when_requested():
     content, artifact = asyncio.run(
         tools["web_fetch"].coroutine(url="https://example.com/a.png", images="auto")
     )
-    assert json.loads(content)["items"][0]["media"][0]["loaded"] is True
+    assert json.loads(content)["items"][0]["media"][0]["loaded"] is False
     assert artifact.image_urls == ["https://example.com/a.png"]
     client.fetch.assert_not_awaited()
 
@@ -198,7 +198,7 @@ def test_web_fetch_refuses_forum_urls_with_a_hint():
 
     content, artifact = asyncio.run(
         tools["web_fetch"].coroutine(
-            url="https://shuiyuan.sjtu.edu.cn/secure-uploads/original/4X/a/b.jpeg"
+            url="https://shuiyuan.sjtu.edu.cn.:443/secure-uploads/original/4X/a/b.jpeg"
         )
     )
 
@@ -381,6 +381,10 @@ def test_deepseek_search_client_http_transport_and_errors():
                 return httpx.Response(
                     429, json={"error": {"message": "too fast", "code": "rate_limit"}}
                 )
+            if q == "empty":
+                return httpx.Response(200, json={"results": []})
+            if q == "malformed":
+                return httpx.Response(200, json={"results": {}})
             return httpx.Response(
                 200,
                 json={
@@ -394,6 +398,8 @@ def test_deepseek_search_client_http_transport_and_errors():
                 },
             )
         if request.url.path == "/v1/tools/fetch":
+            if seen_requests[-1]["body"]["url"].endswith("/empty"):
+                return httpx.Response(200, json={"title": "Empty", "content": "  "})
             return httpx.Response(
                 200,
                 json={"title": "Fetched Title", "content": "# Hello\n\nBody"},
@@ -437,6 +443,14 @@ def test_deepseek_search_client_http_transport_and_errors():
         asyncio.run(client.search("ratelimit"))
     assert exc_429.value.status_code == 429
     assert exc_429.value.retryable is True
+
+    assert asyncio.run(client.search("empty")) == {"results": []}
+    with pytest.raises(DeepSeekSearchError) as exc_malformed:
+        asyncio.run(client.search("malformed"))
+    assert exc_malformed.value.code == "invalid_response"
+    with pytest.raises(DeepSeekSearchError) as exc_empty:
+        asyncio.run(client.fetch("https://example.com/empty"))
+    assert exc_empty.value.code == "no_content"
 
     with pytest.raises(ValueError):
         asyncio.run(client.fetch("ftp://example.com/file"))

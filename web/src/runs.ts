@@ -13,7 +13,7 @@ export interface ToolStep {
   outputPreview?: string
   endEventId?: number
   endDeferred?: boolean
-  status: 'running' | 'completed' | 'failed'
+  status: 'running' | 'completed' | 'failed' | 'unknown'
   elapsed?: number
   hint?: string
   artifactId?: string
@@ -162,12 +162,18 @@ export function groupRounds(events: RunEvent[]): Round[] {
             if (call?.kind) outputPayload.kind = call.kind
             if (call?.page) outputPayload.page = call.page
             if (Array.isArray(call?.sources) && call.sources.length) outputPayload.sources = call.sources
+            if (call?.error) outputPayload.error = call.error
+            const status = call?.status
             round.tools.push({
               key: `${event.id}:${idx}`,
               name,
               arguments: args,
               output: Object.keys(outputPayload).length ? JSON.stringify(outputPayload, null, 2) : '',
-              status: call?.status === 'failed' ? 'failed' : 'completed',
+              status: status === 'completed' || status === 'failed'
+                ? status
+                : status === 'in_progress' || status === 'searching'
+                  ? 'running'
+                  : 'unknown',
             })
           })
         }

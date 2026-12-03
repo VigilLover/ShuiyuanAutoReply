@@ -2,24 +2,20 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
 import io
-import ipaddress
 import logging
 import mimetypes
 import re
-import socket
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html import unescape
 from pathlib import Path
 from typing import Any, Iterable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
-import httpx
 from openai import AsyncOpenAI
 from PIL import Image, UnidentifiedImageError
 
@@ -30,9 +26,14 @@ from shuiyuan_auto_reply.infrastructure.image_transport import (
     remembered_media,
 )
 from shuiyuan_auto_reply.infrastructure.persistence.state import state_directory
+from shuiyuan_auto_reply.infrastructure.tools.public_http import (
+    download_public,
+    public_host,
+)
 
 from .mention_multimodal import (
     SHUIYUAN_HOSTS,
+    ImageInspectResult,
     extract_image_urls,
     normalize_shuiyuan_image_url,
 )
@@ -79,7 +80,7 @@ _IMAGE_REQUEST_HEADERS = {
 
 
 class VisionMediaError(ValueError):
-    pass
+    retryable = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,19 +221,6 @@ def extract_inline_images(value: Any) -> list[tuple[bytes, str, str]]:
     return result
 
 
-async def _assert_public_host(host: str) -> None:
-    try:
-        addresses = await asyncio.get_running_loop().getaddrinfo(
-            host, None, type=socket.SOCK_STREAM
-        )
-    except socket.gaierror as exc:
-        raise VisionMediaError("图片域名无法解析") from exc
-    for address in addresses:
-        ip = ipaddress.ip_address(address[4][0])
-        if not ip.is_global:
-            raise VisionMediaError("禁止访问内网或保留地址")
-
-
 class DeepSeekFilesClient:
     def __init__(
         self, api_key: str, base_url: str = "https://api.deepseek.com"
@@ -290,8 +278,11 @@ class DeepSeekVisionMediaManager:
         source_kind: str,
         source_url: str | None,
         filename: str | None,
+        cache_url: str | None = None,
     ) -> VisualMediaArtifact:
         mime_type, width, height = sniff_image(data)
+        if cache_url is not None:
+            remember_media(cache_url, data)
         digest = hashlib.sha256(data).hexdigest()
         existing = await self.state_store.find_artifact_by_sha256(
             conversation_id, digest, source_kind
@@ -518,6 +509,7 @@ class DeepSeekVisionMediaManager:
         )
 
     @cached_media_attempt
+    @cached_media_attempt
     async def prepare_public_url(
         self,
         url: str,
@@ -527,58 +519,44 @@ class DeepSeekVisionMediaManager:
         description: str = "",
         referer: str | None = None,
     ) -> DeepSeekVisionInput:
-        current = url
-        response_headers: dict[str, str] = {}
+        content_type = ""
         headers = dict(_IMAGE_REQUEST_HEADERS)
-        if referer and referer.startswith(("http://", "https://")):
-            headers["Referer"] = referer
+        try:
+            if public_host(url) in SHUIYUAN_HOSTS:
+                raise ValueError("水源图片须通过论坛工具读取")
+        except ValueError as exc:
+            raise VisionMediaError(str(exc)) from exc
+        if referer:
+            try:
+                if public_host(referer) not in SHUIYUAN_HOSTS:
+                    page = urlparse(referer)
+                    headers["Referer"] = f"{page.scheme}://{page.netloc}/"
+            except ValueError:
+                pass
         data = remembered_media(url)
         if data is None:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(60, connect=10), headers=headers
-            ) as client:
-                for _ in range(5):
-                    parsed = urlparse(current)
-                    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-                        raise VisionMediaError("图片 URL 无效")
-                    await _assert_public_host(parsed.hostname)
-                    async with client.stream(
-                        "GET", current, follow_redirects=False
-                    ) as response:
-                        if response.status_code in {301, 302, 303, 307, 308}:
-                            location = response.headers.get("location")
-                            if not location:
-                                raise VisionMediaError("图片重定向缺少目标地址")
-                            current = urljoin(current, location)
-                            continue
-                        response.raise_for_status()
-                        declared_length = int(
-                            response.headers.get("content-length", "0") or 0
-                        )
-                        if declared_length > MAX_IMAGE_BYTES:
-                            raise VisionMediaError("单张图片不能超过 20MB")
-                        chunks: list[bytes] = []
-                        byte_count = 0
-                        async for chunk in response.aiter_bytes():
-                            byte_count += len(chunk)
-                            if byte_count > MAX_IMAGE_BYTES:
-                                raise VisionMediaError("单张图片不能超过 20MB")
-                            chunks.append(chunk)
-                        data = b"".join(chunks)
-                        response_headers = dict(response.headers)
-                    break
-                else:
-                    raise VisionMediaError("图片重定向次数过多")
-        remember_media(url, data)
+            from shuiyuan_auto_reply.bootstrap.deployment import get_deployment
+
+            byte_limit = min(
+                MAX_IMAGE_BYTES, get_deployment().section("media")["max_image_bytes"]
+            )
+            try:
+                data, content_type = await download_public(
+                    url,
+                    max_bytes=byte_limit,
+                    headers=headers,
+                    blocked_hosts=SHUIYUAN_HOSTS,
+                )
+            except ValueError as exc:
+                raise VisionMediaError(str(exc)) from exc
         artifact = await self._register_bytes(
             data,
             conversation_id=conversation_id,
             source_kind=source_kind,
             source_url=url,
             filename=Path(urlparse(url).path).name
-            or mimetypes.guess_extension(
-                response_headers.get("content-type", "").split(";", 1)[0]
-            ),
+            or mimetypes.guess_extension(content_type.split(";", 1)[0]),
+            cache_url=url,
         )
         return DeepSeekVisionInput(
             source_url=url,
@@ -656,18 +634,22 @@ class DeepSeekVisionMediaManager:
                     existing_urls.add(private_url)
                     results.append(image)
 
-            for public_url in extract_public_image_urls(combined):
+            public_urls = (
+                artifact_value.image_urls
+                if isinstance(artifact_value, ImageInspectResult)
+                else extract_public_image_urls(combined)
+            )
+            for public_url in public_urls:
                 # Forum URLs must never fall back to an unauthenticated public request.
-                if (
-                    normalize_shuiyuan_image_url(public_url)
-                    or urlparse(public_url).netloc.lower() in SHUIYUAN_HOSTS
-                ):
+                if normalize_shuiyuan_image_url(public_url):
                     continue
                 if len(results) >= limit:
                     return results
                 if public_url in existing_urls:
                     continue
                 try:
+                    if public_host(public_url) in SHUIYUAN_HOSTS:
+                        continue
                     image = await self.prepare_public_url(
                         public_url,
                         conversation_id=conversation_id,
@@ -677,10 +659,9 @@ class DeepSeekVisionMediaManager:
                     )
                 except Exception as exc:
                     logging.warning(
-                        "Failed to cache web search image %s from %s: %s",
-                        public_url,
+                        "Failed to prepare public image from %s: %s",
                         name or "web tool",
-                        exc,
+                        type(exc).__name__,
                     )
                     continue
                 existing_urls.add(public_url)

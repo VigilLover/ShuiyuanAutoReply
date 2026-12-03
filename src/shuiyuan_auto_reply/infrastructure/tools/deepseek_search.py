@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from typing import Any
-from urllib.parse import urlparse
 
 import httpx
+
+from .public_http import public_host
 
 DEEPSEEK_SEARCH_BASE_URL = "https://api.deepseek.com"
 MAX_SEARCH_QUERY_CHARS = 128
@@ -36,13 +37,11 @@ class DeepSeekSearchClient:
     def __init__(
         self,
         api_key: str | None = None,
-        base_url: str = DEEPSEEK_SEARCH_BASE_URL,
         *,
         timeout: float = 30.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.api_key = (api_key or "").strip()
-        self.base_url = (base_url or DEEPSEEK_SEARCH_BASE_URL).strip().rstrip("/")
         self.timeout = float(timeout)
         self._transport = transport
 
@@ -86,7 +85,7 @@ class DeepSeekSearchClient:
 
     async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
         headers = self._headers()
-        url = f"{self.base_url}{path}"
+        url = f"{DEEPSEEK_SEARCH_BASE_URL}{path}"
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout, transport=self._transport
@@ -105,7 +104,7 @@ class DeepSeekSearchClient:
                 retryable=True,
             ) from exc
 
-        if response.status_code >= 400:
+        if not response.is_success:
             raise self._error_from_response(response)
         try:
             data = response.json()
@@ -154,9 +153,11 @@ class DeepSeekSearchClient:
                 body["ori_question"] = normalized_question[:MAX_SEARCH_QUERY_CHARS]
 
         data = await self._post("/v1/tools/search", body)
-        results = data.get("results") or []
+        results = data.get("results")
         if not isinstance(results, list):
-            results = []
+            raise DeepSeekSearchError(
+                "DeepSeek Search 响应缺少有效的结果列表", code="invalid_response"
+            )
         return {"results": results}
 
     async def fetch(self, url: str) -> dict[str, Any]:
@@ -165,18 +166,20 @@ class DeepSeekSearchClient:
             raise ValueError("url must not be empty")
         if len(normalized_url) > MAX_FETCH_URL_CHARS:
             raise ValueError(f"url must be at most {MAX_FETCH_URL_CHARS} characters")
-        parsed = urlparse(normalized_url)
-        if (
-            parsed.scheme.lower() not in {"http", "https"}
-            or not parsed.hostname
-            or parsed.username is not None
-            or parsed.password is not None
-        ):
-            raise ValueError("url must be a valid http/https URL without credentials")
+        public_host(normalized_url)
 
         data = await self._post("/v1/tools/fetch", {"url": normalized_url})
+        content = data.get("content")
+        if not isinstance(content, str):
+            raise DeepSeekSearchError(
+                "DeepSeek Fetch 响应缺少有效的正文", code="invalid_response"
+            )
+        if not content.strip():
+            raise DeepSeekSearchError(
+                "DeepSeek Fetch 未取得网页正文", code="no_content"
+            )
         return {
             "url": normalized_url,
             "title": str(data.get("title") or ""),
-            "content": str(data.get("content") or ""),
+            "content": content,
         }

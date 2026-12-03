@@ -36,12 +36,14 @@
 
 1. **默认官方 DeepSeek（`api.deepseek.com` + `deepseek-flash` 系列）**：
    - 默认启用 DeepSeek 官方服务端联网工具 `deepseek_web_search` 与 `deepseek_read_url`（可在设置页「工具与 MCP」中手动开关，默认开启）。
-   - 网页搜索、深度思考搜索、以图搜图及用户消息内链接读取均在 DeepSeek 服务端自动闭环完成；Chat Completions 路径回传 `server_tool_calls`，Responses API 路径回传 `web_search_call`，并脱敏记录到 `model.web_tools` 执行事件。
+   - 搜索和读链接由 DeepSeek 执行。开启思考时，DeepSeek 使用深度搜索打开搜索结果和查找页内内容。关闭思考时，DeepSeek 可以通过 `deepseek_read_url` 阅读用户消息里的链接。原始协议结果用于续调，`model.web_tools` 记录实际调用状态、错误码和来源。
+   - 搜索返回可访问的 `image_url` 时，模型可以用 `load_web_image(url)` 载入选中的图片。用户提供的公网图片直链也可用这个入口。完成下载和校验后才会产生 `[图N]`，可按需插入回复。
    - 服务端联网生效期间，独立的客户端 `web_search` 与 `web_fetch` 强制保持关闭，避免双重联网与重复计费。
 
 2. **自定义模型／非默认配置（或手动关闭服务端联网时）**：
    - 内置独立的 `web_search(query, count=10, ori_question=None, need_content=False)` 与 `web_fetch(url="", cursor=None, max_length=8000, images="none")` 两个工具，底层直接调用 DeepSeek 官方独立接口 `POST /v1/tools/search` 与 `POST /v1/tools/fetch`。
    - 两个独立工具**默认关闭（opt-in）**，需在设置页手动勾选开启。
+   - Search / Fetch 始终向官方 HTTPS 接口使用部署的 `DEEPSEEK_API_KEY` 或设置页填写的官方密钥。自定义聊天网关使用端点配置的专用密钥。旧配置中未绑定端点的 UI 密钥需要在对应配置中重新保存。
    - `web_fetch` 会直接拒绝水源社区域名并提示改用 `forum_read`；对图片直链（`.png`/`.jpg`/`.gif`/`.webp`）仅在 `images="auto"` 时下载载入视觉上下文并登记为 `[图N]`；对网页正文通过 `TurnResults` 按 URL 缓存整页 Markdown，使用 `next_cursor` 翻页时直接从本轮缓存切片返回，**不二次请求 `/v1/tools/fetch`、不重复计费**。
 
 3. **MCP 专用工具**：
@@ -64,7 +66,7 @@
 
 模型看不到任何真实图片地址，只接触两种本轮有效的短句柄，由 `application/image_handles.py` 的 `TurnImageRegistry`（挂在 `TurnResults.images`）登记和解析：
 
-- `[图N]`：本轮 `generate_image` 的结果，以及 `forum_read`、`users`、`web_read` 载入的图片。最终回复只能用它放图；`finalize` 用 `render_image_placeholders` 把它换成 `artifact://…`，再由论坛发布器上传为 `upload://` 或由网页端换成 `/api/artifacts/…`。模型写出的其他图片（`upload://`、`artifact://`、`/api/artifacts/…`、外链、HTML `<img>`、未登记的 `[图N]`）一律删除并记录 `image.placeholder_rejected` 事件。本轮生成但正文漏写的图片仍追加在文末。
+- `[图N]`：本轮 `generate_image` 的结果，以及 `forum_read`、`users`、`web_fetch`、`load_web_image` 载入的图片。最终回复只能用它放图；`finalize` 用 `render_image_placeholders` 把它换成 `artifact://…`，再由论坛发布器上传为 `upload://` 或由网页端换成 `/api/artifacts/…`。模型写出的其他图片（`upload://`、`artifact://`、`/api/artifacts/…`、外链、HTML `<img>`、未登记的 `[图N]`）一律删除并记录 `image.placeholder_rejected` 事件。本轮生成但正文漏写的图片仍追加在文末。
 - `#hN`：历史对话、近期回帖、历史附件和长期记忆里的图片。加载上下文时这些图片被替换成 `[历史图 #hN：描述]` 或 `#hN`，只能作为 `generate_image` 的参考图，不能在回复中展示。`manage_mention_memory` 写入前会把句柄还原成真实地址，避免把只在本轮有效的句柄存进记忆。人设历史发言片段只用于学语气，其中的图片在加载时直接删除。
 
 `references[].url` 可以填 `[图N]`、`#hN` 或普通图片地址；未知句柄返回 `unknown_image_handle`。句柄每轮重新编号，历史里残留的旧句柄在加载时会被中和。用户要图而检索提前收敛、用尽查询／模型调查轮次，或单个工具批次超时，且本轮还没调用过 `generate_image` 时，控制器会保留一轮只允许生图的调用；总时限只剩收尾保留时间时仍直接收尾。收尾提示会写明本轮可用的 `[图N]`，没有时明确告知本轮无图、不得声称已附图。
@@ -118,6 +120,8 @@
 ## 按需查看图片
 
 `forum_read` 和 `web_fetch` 默认使用 `images="none"`，普通读帖、网页抓取和文字搜索不自动加载图片。模型只有在确需看图时才显式传入 `images="auto"`；`forum_read` 还支持 `images="selected"` 和 `image_refs`，按引用选择图片。当前请求直接附带的图片仍自动加载；被回复楼层和普通工具结果中的图片不自动下载。合照使用 `users(usernames=[…], include_avatar=true)` → `generate_image(references=[…])`，不要求逐张识图。
+
+原生联网通过 `load_web_image` 下载选定的公开图片。公网下载使用实际连接前校验过的 DNS 地址，逐跳检查重定向，且不携带站点 Cookie 和模型密钥。
 
 原图、secure-uploads 和头像走论坛认证路径，失败后不降级成无鉴权公开下载；`secure-uploads/original/…/<sha1>.<ext>` 与 `optimized/…_2_WxH.<ext>` 会先换算成 `upload://<base62(sha1)>.<ext>` 短地址再下载（sha1 直链需要签名，Bot 拿不到）。长边 ≤512px 且 ≤300KB 的图片以 `detail=low` 内联发送，其余经 Files API 上传并缓存 file_id 七天；只有提供商返回 400 才把内联图改走 Files API。成功字节和确定性失败在本轮共享；查看图片与准备参考图复用已下载字节。下载、上传或解析失败只记入 `image_failures`、运行事件和管理日志，不加入最终正文；图片不可用不算整轮失败，模型继续依据现有文字回答，也不据此猜测图片内容。
 

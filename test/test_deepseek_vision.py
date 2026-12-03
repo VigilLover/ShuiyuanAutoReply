@@ -1,5 +1,7 @@
 import asyncio
 import io
+import json
+import socket
 import sqlite3
 import tempfile
 import unittest
@@ -7,12 +9,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 from fastapi.testclient import TestClient
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from PIL import Image
 
 from shuiyuan_auto_reply.application import BotContext, BotService, HandlerRegistry
+from shuiyuan_auto_reply.application.image_handles import render_image_placeholders
 from shuiyuan_auto_reply.application.tool_results import TurnResults, current_turn
 from shuiyuan_auto_reply.bootstrap.settings import (
     DeepSeekApiFormat,
@@ -40,6 +42,11 @@ from shuiyuan_auto_reply.infrastructure.llm.legacy_chat import (
 from shuiyuan_auto_reply.infrastructure.persistence import (
     SQLiteSessionRepository,
     SQLiteStateStore,
+)
+from shuiyuan_auto_reply.infrastructure.tools.public_http import (
+    PublicResolver,
+    download_public,
+    public_host,
 )
 from shuiyuan_auto_reply.interfaces.api.app import create_app
 
@@ -124,23 +131,55 @@ class VisionContractTests(unittest.TestCase):
 
 
 class VisionAgentNodeTests(unittest.IsolatedAsyncioTestCase):
-    def _public_download(self, manager, data, artifact):
-        async def respond(_request: httpx.Request) -> httpx.Response:
-            return httpx.Response(
-                200, content=data, headers={"content-type": "image/png"}
-            )
-
-        client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-        return (
-            patch(
-                "shuiyuan_auto_reply.features.mention.deepseek_vision._assert_public_host",
-                new=AsyncMock(),
-            ),
-            patch(
-                "shuiyuan_auto_reply.features.mention.deepseek_vision.httpx.AsyncClient",
-                return_value=client,
-            ),
+    def _public_download(self, data):
+        return patch(
+            "shuiyuan_auto_reply.features.mention.deepseek_vision.download_public",
+            new=AsyncMock(return_value=(data, "image/png")),
         )
+
+    async def test_public_dns_passes_only_validated_numeric_addresses_to_connector(
+        self,
+    ):
+        loop = asyncio.get_running_loop()
+        public = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        private = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        with patch.object(loop, "getaddrinfo", new=AsyncMock(return_value=[public])):
+            rows = await PublicResolver().resolve("cdn.example", 443)
+        self.assertEqual(rows[0]["host"], public[4][0])
+        self.assertEqual(rows[0]["flags"], socket.AI_NUMERICHOST)
+        with patch.object(
+            loop, "getaddrinfo", new=AsyncMock(return_value=[public, private])
+        ):
+            with self.assertRaisesRegex(ValueError, "非公网地址"):
+                await PublicResolver().resolve("cdn.example", 443)
+
+    def test_public_url_rejects_noncanonical_ip_literals(self):
+        with self.assertRaisesRegex(ValueError, "IP 地址格式无效"):
+            public_host("http://1.2/image.png")
+        self.assertEqual(
+            public_host("https://café.example./image.png"), "xn--caf-dma.example"
+        )
+
+    async def test_public_image_redirect_validates_destination_before_request(self):
+        response = SimpleNamespace(
+            status=302, headers={"Location": "https://forum.example.:443/image"}
+        )
+        session = MagicMock()
+        session.__aenter__.return_value = session
+        session.get.return_value.__aenter__.return_value = response
+        with patch(
+            "shuiyuan_auto_reply.infrastructure.tools.public_http.aiohttp.ClientSession",
+            return_value=session,
+        ) as session_factory:
+            with self.assertRaisesRegex(ValueError, "论坛工具"):
+                await download_public(
+                    "https://cdn.example/image",
+                    max_bytes=1024,
+                    headers={},
+                    blocked_hosts={"forum.example"},
+                )
+        session.get.assert_called_once()
+        self.assertFalse(session_factory.call_args.kwargs["trust_env"])
 
     async def test_small_public_image_is_sent_inline_at_low_detail(self):
         data = png_bytes()
@@ -155,8 +194,7 @@ class VisionAgentNodeTests(unittest.IsolatedAsyncioTestCase):
         manager = DeepSeekVisionMediaManager.__new__(DeepSeekVisionMediaManager)
         manager._register_bytes = AsyncMock(return_value=artifact)
         manager.ensure_file_id = AsyncMock(return_value="file_asset_public")
-        host_patch, client_patch = self._public_download(manager, data, artifact)
-        with host_patch, client_patch:
+        with self._public_download(data):
             result = await manager.prepare_public_url(
                 "https://cdn.example/result.png",
                 conversation_id="conversation-1",
@@ -188,8 +226,7 @@ class VisionAgentNodeTests(unittest.IsolatedAsyncioTestCase):
         manager = DeepSeekVisionMediaManager.__new__(DeepSeekVisionMediaManager)
         manager._register_bytes = AsyncMock(return_value=artifact)
         manager.ensure_file_id = AsyncMock(return_value="file_asset_large")
-        host_patch, client_patch = self._public_download(manager, data, artifact)
-        with host_patch, client_patch:
+        with self._public_download(data):
             result = await manager.prepare_public_url(
                 "https://cdn.example/large.png",
                 conversation_id="conversation-1",
@@ -198,6 +235,84 @@ class VisionAgentNodeTests(unittest.IsolatedAsyncioTestCase):
         manager.ensure_file_id.assert_awaited_once_with(artifact)
         self.assertEqual(
             result.content_block, {"type": "file", "file_id": "file_asset_large"}
+        )
+
+    async def test_selected_native_web_image_can_be_included_in_the_reply(self):
+        source_url = "https://cdn.example/image/42"
+        data = png_bytes()
+        artifact = VisualMediaArtifact(
+            artifact_id="native-web-image",
+            mime_type="image/png",
+            local_path="/tmp/native-web-image.png",
+            byte_count=len(data),
+            source_kind="web_search",
+            source_url=source_url,
+        )
+        model = MentionDeepSeekModel.__new__(MentionDeepSeekModel)
+        model.vision_media = DeepSeekVisionMediaManager.__new__(
+            DeepSeekVisionMediaManager
+        )
+        model.vision_media._register_bytes = AsyncMock(return_value=artifact)
+        model.vision_media.content_block = AsyncMock(
+            return_value={"type": "file", "file_id": "file_native_web"}
+        )
+        tool = model._load_web_image_tool()
+        call = {
+            "name": tool.name,
+            "id": "image_call",
+            "type": "tool_call",
+            "args": {"url": source_url},
+        }
+        message = await tool.ainvoke(call)
+        self.assertFalse(json.loads(message.content)["items"][0]["media"][0]["loaded"])
+        for api_format in DeepSeekApiFormat:
+            with self.subTest(api_format=api_format):
+                model.api_format = api_format
+                turn = TurnResults()
+                token = current_turn.set(turn)
+                try:
+                    with self._public_download(data) as download:
+                        await model._collect_tool_output_images(
+                            {"messages": [AIMessage(content="Native search results")]}
+                        )
+                        download.assert_not_awaited()
+                        result = await model._collect_tool_output_images(
+                            {"messages": [message]}
+                        )
+                        download.assert_awaited_once()
+                    updated = result["messages"][0].content
+                    if api_format is DeepSeekApiFormat.RESPONSES:
+                        self.assertEqual(updated[-1]["file_id"], "file_native_web")
+                        updated = updated[0]["text"]
+                    media = json.loads(updated)["items"][0]["media"][0]
+                    self.assertEqual(media["ref"], "[图1]")
+                    self.assertTrue(media["loaded"])
+                    self.assertIn(
+                        artifact.uri,
+                        render_image_placeholders("[图1]", turn.images).text,
+                    )
+                finally:
+                    current_turn.reset(token)
+
+    async def test_unavailable_web_image_does_not_create_a_display_handle(self):
+        model = MentionDeepSeekModel.__new__(MentionDeepSeekModel)
+        model.vision_media = SimpleNamespace(
+            prepare_tool_output=AsyncMock(return_value=[])
+        )
+        tool = model._load_web_image_tool()
+        message = await tool.ainvoke(
+            {
+                "name": tool.name,
+                "id": "image_call",
+                "type": "tool_call",
+                "args": {"url": "https://cdn.example/image/42"},
+            }
+        )
+        result = await model._collect_tool_output_images({"messages": [message]})
+        self.assertEqual(result["response_visual_artifacts"], [])
+        self.assertEqual(result["messages"][0].status, "error")
+        self.assertEqual(
+            json.loads(result["messages"][0].content)["code"], "image_unavailable"
         )
 
     async def test_generated_image_is_previewed_back_to_the_model(self):

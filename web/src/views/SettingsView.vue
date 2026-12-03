@@ -271,6 +271,7 @@ async function probeConfig() {
       kind: draft.kind,
       base_url: draft.base_url,
       model: draft.model,
+      scope: scope.value,
     }
     if (draft.api_key.trim()) payload.api_key = draft.api_key.trim()
     if (draft.id) payload.config_id = draft.id
@@ -329,6 +330,7 @@ async function save(showStatus = true) {
     item.draft.disabled_mcp_tools = mcp.value.tools.filter((tool: any) => !tool.enabled).map((tool: any) => tool.name)
   }
   await api(`/api/settings/profiles/${scope.value}/draft`, { method: 'PUT', body: JSON.stringify(item.draft) })
+  delete item.draft.official_api_key
   snapshotDrafts()
   if (promptView.value === 'preview') await previewPrompt()
   if (showStatus) setStatus('草稿已保存')
@@ -471,7 +473,7 @@ onBeforeUnmount(() => {
                 <span class="eyebrow">{{ scope === 'web' ? '本应用启用 · 网页对话' : '本应用启用 · 论坛自动回复' }}</span>
                 <strong class="config-active-name">{{ chatActive?.name || '—' }}</strong>
                 <small>{{ chatActive?.model }} · {{ endpointHost(chatActive?.base_url) }}</small>
-                <small class="config-key" :class="{ ok: chatActive?.secret?.configured }">{{ keyLabel(chatActive?.secret, { fallback: chatActive?.source === 'custom' }) }}</small>
+                <small class="config-key" :class="{ ok: chatActive?.secret?.configured }">{{ keyLabel(chatActive?.secret) }}</small>
               </div>
               <div class="config-active-card">
                 <span class="eyebrow">全机器人启用 · 生图</span>
@@ -538,16 +540,16 @@ onBeforeUnmount(() => {
             <div v-if="defaultKeyVisible" class="config-default-key-block">
               <div class="config-default-key-head">
                 <div>
-                  <h3>默认端点密钥</h3>
-                  <p>仅默认文字模型使用；配置自带的密钥优先，修改后需保存草稿或应用生效</p>
+                  <h3>官方 DeepSeek 密钥</h3>
+                  <p>用于官方模型和 Search / Fetch。外部聊天端点在对应模型配置中填写专用密钥。</p>
                 </div>
                 <span class="config-key" :class="{ ok: current().secret?.configured }">{{ keyLabel(current().secret) }}</span>
               </div>
               <input
-                v-model="current().draft.api_key"
+                v-model="current().draft.official_api_key"
                 class="config-default-key-input"
                 type="password"
-                aria-label="默认端点密钥"
+                aria-label="官方 DeepSeek 密钥"
                 :placeholder="current().secret?.configured ? `已配置 ····${current().secret.last_four}（留空保持不变）` : '输入新密钥'"
               />
             </div>
@@ -774,10 +776,10 @@ onBeforeUnmount(() => {
                 </label>
               </div>
               <p v-if="!serverWebActive && !webToolsMeta.deepseek_key_configured" class="web-tools-note warn">
-                未检测到官方 DEEPSEEK_API_KEY；若手动开启 web_search / web_fetch，需在环境变量或默认密钥中配置官方密钥。
+                手动开启 web_search / web_fetch 时，请通过部署配置或本页填写官方 DeepSeek 密钥。
               </p>
               <p v-else-if="serverWebActive" class="web-tools-note">
-                当前默认官方 DeepSeek 已由服务端托管联网搜索与 URL 阅读，独立 web_search / web_fetch 自动关闭。
+                联网由 DeepSeek 执行。开启思考时使用深度搜索，图片可按需载入并插入回复。
               </p>
             </div>
 

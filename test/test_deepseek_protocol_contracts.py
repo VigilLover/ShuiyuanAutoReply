@@ -424,7 +424,11 @@ class DeepSeekToolImageContractTests(unittest.IsolatedAsyncioTestCase):
             deepseek_search_api_key="sk-official",
         )
         model.enabled_tools = None
-        model.disabled_mcp_tools = set()
+        model.disabled_mcp_tools = {
+            "web_search",
+            "image_search",
+            "fetch_webpage_content",
+        }
         model.uses_deepseek_web_tools = True
         model.enabled_web_tools = {"web_search", "web_fetch"}
         model.state_store = SimpleNamespace(replace_tool_catalog=AsyncMock())
@@ -440,10 +444,14 @@ class DeepSeekToolImageContractTests(unittest.IsolatedAsyncioTestCase):
 
         await model.initialize_agent()
 
-        self.assertEqual([tool.name for tool in model.tools], [])
+        self.assertEqual([tool.name for tool in model.tools], ["load_web_image"])
         self.assertEqual(
-            model.llm_with_tools.kwargs["tools"],
+            model.llm_with_tools.kwargs["tools"][1:],
             list(DEEPSEEK_SERVER_WEB_TOOLS),
+        )
+        self.assertEqual(
+            model.llm_with_tools.kwargs["tools"][0]["function"]["name"],
+            "load_web_image",
         )
         model.state_store.replace_tool_catalog.assert_awaited_once_with("web", [])
 
@@ -458,6 +466,12 @@ class DeepSeekToolImageContractTests(unittest.IsolatedAsyncioTestCase):
             supports_deepseek_web_tools("https://4router.example/v1", "deepseek-flash")
         )
         self.assertFalse(supports_deepseek_web_tools(None, "deepseek-v4-pro"))
+        for url in (
+            "http://api.deepseek.com",
+            "https://api.deepseek.com:8443",
+            "https://user@api.deepseek.com",
+        ):
+            self.assertFalse(supports_deepseek_web_tools(url, "deepseek-flash"))
 
         model = MentionDeepSeekModel.__new__(MentionDeepSeekModel)
         model.provider_settings = SimpleNamespace(
@@ -510,11 +524,28 @@ class DeepSeekToolImageContractTests(unittest.IsolatedAsyncioTestCase):
 
         server_calls = [
             {
-                "id": "call_ws_1",
-                "kind": "search",
-                "queries": ["DeepSeek API"],
-                "sources": [{"title": "Docs", "url": "https://api-docs.deepseek.com"}],
-                "signature": "opaque-secret-sig",
+                "index": 0,
+                "reasoning_content": "step reasoning",
+                "calls": [
+                    {
+                        "id": "call_ws_1",
+                        "type": "deepseek_web_search",
+                        "kind": "search",
+                        "status": "completed",
+                        "action": {"type": "search", "queries": ["DeepSeek API"]},
+                        "sources": [
+                            {"title": "Docs", "url": "https://api-docs.deepseek.com"}
+                        ],
+                    },
+                    {
+                        "id": "call_read_1",
+                        "type": "deepseek_read_url",
+                        "kind": "read_link",
+                        "status": "failed",
+                        "error": {"code": "unavailable"},
+                        "signature": "opaque-secret-sig",
+                    },
+                ],
             }
         ]
         result = model._create_chat_result(
@@ -546,8 +577,13 @@ class DeepSeekToolImageContractTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ai_msg.additional_kwargs["annotations"]), 1)
 
         summaries = extract_server_web_tool_calls(ai_msg)
-        self.assertEqual(len(summaries), 1)
+        self.assertEqual(len(summaries), 2)
         self.assertEqual(summaries[0]["name"], "deepseek_web_search")
+        self.assertEqual(summaries[0]["sources"][0]["title"], "Docs")
+        self.assertEqual(summaries[1]["name"], "deepseek_read_url")
+        self.assertEqual(summaries[1]["status"], "failed")
+        self.assertEqual(summaries[1]["error"], {"code": "unavailable"})
+        self.assertNotIn("step reasoning", str(summaries))
         self.assertNotIn("signature", str(summaries))
 
         payload = model._get_request_payload(
@@ -567,14 +603,40 @@ class DeepSeekToolImageContractTests(unittest.IsolatedAsyncioTestCase):
                     "page": {"url": "https://example.com", "title": "Example"},
                     "signature": "encrypted-page-body",
                 },
+                {
+                    "type": "web_search_call",
+                    "id": "ws_image",
+                    "status": "completed",
+                    "kind": "deep_image_search",
+                    "action": {
+                        "type": "search",
+                        "sources": [
+                            {
+                                "url": "https://example.com/gallery",
+                                "image_url": "https://cdn.example.com/image/42",
+                            },
+                            {"url": "https://example.com/other"},
+                        ],
+                    },
+                },
                 {"type": "output_text", "text": "done"},
             ]
         )
         summaries = extract_server_web_tool_calls(ai_msg)
-        self.assertEqual(len(summaries), 1)
+        self.assertEqual(len(summaries), 2)
         self.assertEqual(summaries[0]["name"], "deepseek_read_url")
         self.assertEqual(summaries[0]["page"]["url"], "https://example.com")
         self.assertNotIn("encrypted-page-body", str(summaries))
+        self.assertEqual(
+            summaries[1]["sources"],
+            [
+                {
+                    "url": "https://example.com/gallery",
+                    "image_url": "https://cdn.example.com/image/42",
+                },
+                {"url": "https://example.com/other"},
+            ],
+        )
 
     async def test_tool_image_replaces_matching_tool_message_not_user_message(self):
         image = _image({"type": "file", "file_id": "file_tool_1"})

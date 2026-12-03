@@ -141,18 +141,22 @@ test('server-side model.web_tools events attach completed steps to their round',
         {
           name: 'deepseek_read_url',
           kind: 'read_link',
-          status: 'completed',
-          page: { url: 'https://www.sjtu.edu.cn', title: 'SJTU' },
+          status: 'failed',
+          error: { code: 'unavailable' },
         },
+        { name: 'deepseek_web_search' },
       ],
     }),
     ev('model.completed', { usage: { input_tokens: 50, output_tokens: 20 } }),
   ]
   const rounds = groupRounds(events)
   assert.equal(rounds.length, 1)
-  assert.equal(rounds[0].tools.length, 2)
+  assert.equal(rounds[0].tools.length, 3)
   assert.equal(rounds[0].tools[0].name, 'deepseek_web_search')
   assert.equal(rounds[0].tools[0].status, 'completed')
   assert.ok(rounds[0].tools[0].output.includes('https://www.sjtu.edu.cn'))
   assert.equal(rounds[0].tools[1].name, 'deepseek_read_url')
+  assert.equal(rounds[0].tools[1].status, 'failed')
+  assert.ok(rounds[0].tools[1].output.includes('unavailable'))
+  assert.equal(rounds[0].tools[2].status, 'unknown')
 })

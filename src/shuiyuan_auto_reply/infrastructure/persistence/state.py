@@ -25,6 +25,9 @@ from shuiyuan_auto_reply.domain import (
     ReplyResult,
 )
 
+from .model_configs import endpoint_origin
+from .model_configs import secret_name as model_config_secret_name
+
 
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
@@ -1535,6 +1538,22 @@ class SQLiteStateStore:
             else:
                 if await self.model_config_scopes(config_id, db=db):
                     raise ModelConfigInUseError(config_id)
+                previous = await (
+                    await db.execute(
+                        "SELECT kind, base_url FROM model_configs WHERE id=?",
+                        (config_id,),
+                    )
+                ).fetchone()
+                if (
+                    previous
+                    and previous["kind"] == "chat"
+                    and endpoint_origin(previous["base_url"])
+                    != endpoint_origin(value["base_url"])
+                ):
+                    await db.execute(
+                        "DELETE FROM secret_values WHERE name=?",
+                        (model_config_secret_name(config_id),),
+                    )
                 cursor = await db.execute(
                     """UPDATE model_configs
                     SET name=?, base_url=?, model=?, api_format=?, updated_at=?

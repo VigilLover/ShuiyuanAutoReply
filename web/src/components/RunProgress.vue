@@ -217,6 +217,7 @@ const stopLabel = computed(() => summary.value.stopReason ? (STOP_REASON_LABELS[
                     <em v-if="step.elapsed !== undefined">{{ formatSeconds(step.elapsed) }}</em>
                     <em v-if="step.status === 'failed'" class="run-tool-failed">失败</em>
                     <em v-else-if="step.status === 'running'" class="run-tool-running">运行中</em>
+                    <em v-else-if="step.status === 'unknown'">状态未确认</em>
                   </span>
                   <PhCaretRight class="step-caret" :size="12" />
                 </summary>

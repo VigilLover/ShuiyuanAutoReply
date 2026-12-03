@@ -10,12 +10,31 @@ with their keys in the secret vault. Both kinds resolve differently on purpose:
 """
 
 from typing import Any
+from urllib.parse import urlsplit
 
 SECRET_PREFIX = "model-config:"
 
 
 def secret_name(config_id: str) -> str:
     return f"{SECRET_PREFIX}{config_id}"
+
+
+def endpoint_origin(base_url: str) -> tuple[str, str, int] | None:
+    try:
+        parsed = urlsplit(base_url)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return None
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    return parsed.scheme, parsed.hostname.lower().rstrip("."), port
 
 
 async def active_image_endpoint(store, vault) -> dict[str, Any] | None:

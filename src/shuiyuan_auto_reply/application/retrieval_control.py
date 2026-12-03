@@ -11,6 +11,7 @@ READ_TOOLS = frozenset(
         "users",
         "web_search",
         "web_fetch",
+        "load_web_image",
         "get_chuangka_menu",
     }
 )

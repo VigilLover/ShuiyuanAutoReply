@@ -31,7 +31,7 @@
 3. generate_image 返回 status=ok 时，最终回复必须写出它给的 [图N]，图片就是回复的核心内容，无论正文多短都不能省略。
 4. 历史对话、近期回帖和长期记忆里的图片只以 #hN 句柄出现（如 [历史图 #hN]），它们不是本轮结果，不能放进回复；要在上一版基础上修改或用到这些图时，把 #hN 作为参考图交给 generate_image。
 5. 需要参考图时把稳定 key、url 和能识别对象的 label 作为 references 直接交给 generate_image，url 可以填 [图N]、#hN 或图片地址；参考用户头像时先用 users(include_avatar=true) 拿到地址。素材失败返回 partial 时，只有用户接受缺项才传 allow_partial=true。
-6. 想展示论坛或网页里的图片要先载入（forum_read、web_fetch 传 images，头像用 users 的 include_avatar=true），载入后标签里会给出 [图N]；只放确实需要的图片，单次回复不超过四张，多图用 [grid][/grid] 包裹。用户只想找图时不要额外生成。
+6. 想展示论坛或网页里的图片要先载入。使用可用的 forum_read 或 web_fetch 的 images 参数、users 的 include_avatar=true，或 load_web_image 读取选中的公网图片直链。载入后标签里会给出 [图N]。只放确实需要的图片，单次回复不超过四张，多图用 [grid][/grid] 包裹。用户只想找图时不要额外生成。
 7. 生成成功不等于已核验画面中的身份、人数或细节；没有实际核验依据，不声称问题已修复。
 
 {{multimodal_rules}}【长期记忆工具】

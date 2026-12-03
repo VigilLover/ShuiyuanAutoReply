@@ -339,15 +339,15 @@ class MentionChatModel(ContextMixin, ToolsRuntimeMixin, FinalizeMixin):
             for name in (getattr(self, "enabled_web_tools", None) or ())
             if name in OPT_IN_WEB_TOOL_NAMES
         }
-        opt_in_web_tools = (
-            []
-            if uses_server_web_tools or not selected_web_tools
-            else [
+        web_tools = []
+        if uses_server_web_tools:
+            web_tools.append(self._load_web_image_tool())
+        elif selected_web_tools:
+            web_tools = [
                 tool
                 for tool in self._load_web_tools()
                 if tool.name in selected_web_tools
             ]
-        )
         other_function_like_tools = shuiyuan_tools + memory_tools
         tool_catalog = (
             [{"name": tool.name, "source": "mcp"} for tool in mcp_tools]
@@ -375,16 +375,16 @@ class MentionChatModel(ContextMixin, ToolsRuntimeMixin, FinalizeMixin):
                 if tool.name in self.enabled_tools
             ]
 
-        all_tools = enabled_mcp_tools + other_function_like_tools + opt_in_web_tools
+        all_tools = enabled_mcp_tools + other_function_like_tools + web_tools
         self.tools = all_tools
         bound_tools: list[Any] = list(all_tools)
         if uses_server_web_tools:
             bound_tools.extend(DEEPSEEK_SERVER_WEB_TOOLS)
         logging.info(
-            "Binding LLM with %d client tool(s) including %d memory tool(s), %d opt-in web tool(s), server_web_tools=%s",
+            "Binding LLM with %d client tool(s) including %d memory tool(s), %d web tool(s), server_web_tools=%s",
             len(all_tools),
             len(memory_tools),
-            len(opt_in_web_tools),
+            len(web_tools),
             uses_server_web_tools,
         )
         self.llm_with_tools = self.llm.bind_tools(bound_tools)
@@ -551,7 +551,7 @@ class MentionChatModel(ContextMixin, ToolsRuntimeMixin, FinalizeMixin):
                 )
             else:
                 server_note = (
-                    "服务端联网搜索与外部链接阅读已自动启用。"
+                    "服务端联网已启用。确需查看或展示网页图片时，用 load_web_image 载入选中的图片直链。"
                     if getattr(self, "uses_deepseek_web_tools", False)
                     else ""
                 )

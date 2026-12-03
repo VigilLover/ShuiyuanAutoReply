@@ -1,3 +1,4 @@
+import json
 import logging
 from dataclasses import replace
 from typing import Any
@@ -21,9 +22,13 @@ from shuiyuan_auto_reply.infrastructure.llm.deepseek import (
 )
 from shuiyuan_auto_reply.shuiyuan.shuiyuan_model import ShuiyuanModel
 
-from .deepseek_vision import MAX_IMAGES_PER_TURN, DeepSeekVisionMediaManager
+from .deepseek_vision import (
+    MAX_IMAGES_PER_TURN,
+    DeepSeekVisionInput,
+    DeepSeekVisionMediaManager,
+)
 from .mention_chat_model import MentionChatModel, MentionGraphState
-from .mention_multimodal import extract_image_urls
+from .mention_multimodal import ImageInspectResult, extract_image_urls
 
 # Backwards-compatible aliases for tests and callers of the previous module layout.
 _mk_deepseek_llm = build_chat_model
@@ -220,10 +225,8 @@ class MentionDeepSeekModel(MentionChatModel):
     async def _collect_tool_output_images(
         self, state: MentionGraphState
     ) -> MentionGraphState:
-        existing = list(state.get("image_inputs", []) or [])
+        existing = list(state.get("image_inputs", []) or [])[:MAX_IMAGES_PER_TURN]
         remaining = min(4, MAX_IMAGES_PER_TURN - len(existing))
-        if remaining <= 0:
-            return {"image_inputs": existing[:MAX_IMAGES_PER_TURN]}
         tool_messages: list[ToolMessage] = []
         for message in reversed(state.get("messages", [])):
             if getattr(message, "type", None) != "tool":
@@ -233,7 +236,8 @@ class MentionDeepSeekModel(MentionChatModel):
         tool_messages = [
             m
             for m in tool_messages
-            if m.name in {"forum_read", "users", "web_fetch", "generate_image"}
+            if m.name
+            in {"forum_read", "users", "web_fetch", "load_web_image", "generate_image"}
         ]
         if not tool_messages:
             return {"image_inputs": existing}
@@ -253,14 +257,13 @@ class MentionDeepSeekModel(MentionChatModel):
             )
 
         new_images = []
-        replacements: list[ToolMessage] = []
+        messages: list[ToolMessage | HumanMessage] = []
         existing_urls = {image.source_url for image in existing}
         for message in tool_messages:
-            message_images = await images_for(
-                message, remaining - len(new_images), existing_urls
+            limit = remaining - len(new_images)
+            message_images = (
+                await images_for(message, limit, existing_urls) if limit > 0 else []
             )
-            if not message_images:
-                continue
             turn = current_turn.get()
             if turn:
                 message_images = [
@@ -272,7 +275,21 @@ class MentionDeepSeekModel(MentionChatModel):
                 ]
             new_images.extend(message_images)
             existing_urls.update(image.source_url for image in message_images)
-            if self.uses_responses_api:
+            replace_message = False
+            if message.name in {"load_web_image", "web_fetch"} and isinstance(
+                message.artifact, ImageInspectResult
+            ):
+                selected = next(
+                    (
+                        image
+                        for image in existing + new_images
+                        if image.source_url in message.artifact.image_urls
+                    ),
+                    None,
+                )
+                message = self._web_image_output(message, selected)
+                replace_message = True
+            if self.uses_responses_api and message_images:
                 output = tool_output_blocks(message.content)
                 for index, image in enumerate(message_images, 1):
                     output.append(
@@ -284,8 +301,11 @@ class MentionDeepSeekModel(MentionChatModel):
                         }
                     )
                     output.append(as_responses_image_block(image.content_block))
-                replacements.append(message.model_copy(update={"content": output}))
-        if not new_images:
+                message = message.model_copy(update={"content": output})
+                replace_message = True
+            if replace_message:
+                messages.append(message)
+        if not new_images and not messages:
             return {"image_inputs": existing}
         visual_artifacts = list(state.get("response_visual_artifacts", []) or [])
         # Generated previews are already delivered through generated_artifacts.
@@ -296,18 +316,43 @@ class MentionDeepSeekModel(MentionChatModel):
             "image_inputs": existing + new_images,
             "response_visual_artifacts": visual_artifacts,
         }
-        if self.uses_responses_api:
-            result["messages"] = replacements
-        else:
-            result["messages"] = [
+        if not self.uses_responses_api and new_images:
+            messages.append(
                 HumanMessage(
                     content=build_deepseek_content(
                         "以上图片来自本轮工具返回，请结合对应来源文字继续回答。",
                         new_images,
                     )
                 )
-            ]
+            )
+        if messages:
+            result["messages"] = messages
         return result
+
+    @staticmethod
+    def _web_image_output(
+        message: ToolMessage, image: DeepSeekVisionInput | None
+    ) -> ToolMessage:
+        if image is None:
+            payload = {
+                "status": "error",
+                "code": "image_unavailable",
+                "message": "图片无法载入或已经达到本轮图片上限",
+                "retryable": False,
+            }
+        else:
+            payload = json.loads(message.content)
+            media = payload["items"][0]["media"][0]
+            media["loaded"] = True
+            if image.handle:
+                media["ref"] = image.handle
+        return message.model_copy(
+            update={
+                "content": json.dumps(payload, ensure_ascii=False),
+                "artifact": None,
+                "status": "success" if image else "error",
+            }
+        )
 
     async def _call_model(self, state: MentionGraphState) -> MentionGraphState:
         try:

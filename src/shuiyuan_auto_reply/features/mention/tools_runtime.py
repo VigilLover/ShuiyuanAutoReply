@@ -5,7 +5,6 @@ import inspect
 import json
 import logging
 import os
-import re
 import uuid
 from typing import Any, List, Literal, Tuple
 from urllib.parse import urlparse
@@ -22,10 +21,9 @@ from shuiyuan_auto_reply.application.retrieval_control import (
 )
 from shuiyuan_auto_reply.application.tool_results import cached_query, current_turn
 from shuiyuan_auto_reply.domain import GeneratedImageArtifact
-from shuiyuan_auto_reply.infrastructure.llm.deepseek import (
-    is_official_deepseek_endpoint,
-)
 from shuiyuan_auto_reply.infrastructure.tools import DeepSeekSearchClient
+from shuiyuan_auto_reply.infrastructure.tools.deepseek_search import MAX_FETCH_URL_CHARS
+from shuiyuan_auto_reply.infrastructure.tools.public_http import public_host
 
 from .context_budget import project_messages
 from .graph_state import MentionGraphState
@@ -33,6 +31,42 @@ from .image_generation import ImageGenerationService, image_timeout_seconds
 from .mention_multimodal import SHUIYUAN_HOSTS, ImageInspectResult
 from .shuiyuan_tools_wrapper import ShuiyuanToolsWrapper
 from .tool_catalog import FORUM_TOOL_NAMES
+
+
+class ForumWebUrlError(ValueError):
+    code = "use_forum_tools"
+
+
+def _external_web_url(url: str) -> str:
+    normalized = url.strip()
+    if not normalized or len(normalized) > MAX_FETCH_URL_CHARS:
+        raise ValueError(f"URL 长度须在 1 至 {MAX_FETCH_URL_CHARS} 字符之间")
+    if public_host(normalized) in SHUIYUAN_HOSTS:
+        raise ForumWebUrlError("水源社区内容请用 forum_read 或 users 读取")
+    return normalized
+
+
+def _web_image_result(url: str, *, load: bool) -> tuple[str, ImageInspectResult | None]:
+    payload = {
+        "status": "ok",
+        "items": [
+            {
+                "ref": url,
+                "url": url,
+                "media": [{"ref": "image-1", "url": url, "loaded": False}],
+            }
+        ],
+    }
+    return (
+        json.dumps(payload, ensure_ascii=False),
+        (
+            ImageInspectResult(
+                image_urls=[url], source="web_search", description="网页图片"
+            )
+            if load
+            else None
+        ),
+    )
 
 
 def mcp_text_content(value: Any) -> str:
@@ -238,17 +272,27 @@ class ToolsRuntimeMixin:
 
     def _deepseek_search_api_key(self) -> str:
         settings = getattr(self, "provider_settings", None)
-        if settings is not None:
-            key = (getattr(settings, "deepseek_search_api_key", None) or "").strip()
-            if key:
-                return key
-            if is_official_deepseek_endpoint(
-                getattr(settings, "mention_base_url", None)
-            ):
-                key = (getattr(settings, "deepseek_api_key", None) or "").strip()
-                if key:
-                    return key
-        return (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+        key = (getattr(settings, "deepseek_search_api_key", None) or "").strip()
+        return key or (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+
+    def _load_web_image_tool(self) -> StructuredTool:
+        async def load_web_image(url: str) -> tuple[str, ImageInspectResult | None]:
+            """载入一张选定的公网图片，供查看或在回复中展示。
+
+            使用 DeepSeek 联网结果的 image_url 或用户明确提供的图片直链。
+            有 [图N] 才表示图片已载入。水源图片通过 forum_read 或 users 载入。
+            """
+            try:
+                return _web_image_result(_external_web_url(url), load=True)
+            except ValueError as exc:
+                return (
+                    json.dumps(ShuiyuanToolsWrapper._error(exc), ensure_ascii=False),
+                    None,
+                )
+
+        return StructuredTool.from_function(
+            coroutine=load_web_image, response_format="content_and_artifact"
+        )
 
     def _load_web_tools(self) -> List[StructuredTool]:
         """Expose standalone DeepSeek Search & Fetch tools for opt-in use."""
@@ -339,51 +383,13 @@ class ToolsRuntimeMixin:
                     if url and url.strip() != state["url"]:
                         raise ValueError("Cursor URL conflicts with the supplied URL")
                     url, offset = state["url"], int(state["offset"])
-                normalized_url = url.strip()
-                if not normalized_url:
-                    raise ValueError("url must not be empty")
-                if urlparse(normalized_url).netloc.lower() in SHUIYUAN_HOSTS:
-                    return (
-                        json.dumps(
-                            {
-                                "status": "error",
-                                "code": "use_forum_tools",
-                                "message": "水源社区内容需要登录，web_fetch 读不到",
-                                "hint": "用 forum_read（topic_id+post_number 或 post_id）"
-                                "读取帖子；用户头像和帖内图片通过 users / forum_read 加载",
-                                "retryable": False,
-                            },
-                            ensure_ascii=False,
-                        ),
-                        None,
-                    )
-                if re.search(r"\.(?:png|jpe?g|gif|webp)(?:\?|$)", normalized_url, re.I):
-                    payload = {
-                        "status": "ok",
-                        "items": [
-                            {
-                                "ref": normalized_url,
-                                "url": normalized_url,
-                                "media": [
-                                    {
-                                        "ref": "image-1",
-                                        "url": normalized_url,
-                                        "loaded": images != "none",
-                                    }
-                                ],
-                            }
-                        ],
-                    }
-                    return (
-                        json.dumps(payload, ensure_ascii=False),
-                        (
-                            ImageInspectResult(
-                                image_urls=[normalized_url], description="网页图片"
-                            )
-                            if images != "none"
-                            else None
-                        ),
-                    )
+                normalized_url = _external_web_url(url)
+                if (
+                    urlparse(normalized_url)
+                    .path.lower()
+                    .endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
+                ):
+                    return _web_image_result(normalized_url, load=images != "none")
                 fetched = await cached_query(
                     f"web_fetch:{normalized_url}",
                     lambda: client.fetch(normalized_url),

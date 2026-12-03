@@ -36,8 +36,19 @@ def is_official_deepseek_endpoint(base_url: str | None) -> bool:
     raw = (base_url or "").strip()
     if not raw:
         return True
-    parsed = urlparse(raw if "://" in raw else f"https://{raw}")
-    return (parsed.hostname or "").lower() == "api.deepseek.com"
+    try:
+        parsed = urlparse(raw)
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname == "api.deepseek.com"
+            and parsed.port in {None, 443}
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except ValueError:
+        return False
 
 
 def supports_deepseek_web_tools(base_url: str | None, model_name: str | None) -> bool:
@@ -59,9 +70,9 @@ def _summarize_web_sources(sources: Any) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         entry = {
-            key: item.get(key)
-            for key in ("title", "url", "site_name", "published_at")
-            if item.get(key)
+            key: item[key]
+            for key in ("title", "url", "site_name", "published_at", "image_url")
+            if isinstance(item.get(key), str) and item[key]
         }
         snippet = item.get("snippet")
         if snippet:
@@ -76,12 +87,12 @@ def _summarize_server_web_call(raw: dict[str, Any]) -> dict[str, Any]:
     kind = str(raw.get("kind") or "")
     tool_name = (
         "deepseek_read_url"
-        if kind in {"read_link", "read_url"}
+        if raw.get("type") == "deepseek_read_url" or kind in {"read_link", "read_url"}
         else "deepseek_web_search"
     )
     summary: dict[str, Any] = {
         "name": tool_name,
-        "status": str(raw.get("status") or "completed"),
+        "status": str(raw.get("status") or "unknown"),
     }
     if raw.get("id"):
         summary["id"] = str(raw["id"])
@@ -99,10 +110,20 @@ def _summarize_server_web_call(raw: dict[str, Any]) -> dict[str, Any]:
         summary["queries"] = [str(q) for q in queries[:10] if q]
     page = raw.get("page")
     if isinstance(page, dict):
-        page_summary = {k: str(page[k]) for k in ("url", "title") if page.get(k)}
+        page_summary = {
+            k: page[k]
+            for k in ("url", "title", "published_at")
+            if isinstance(page.get(k), str) and page[k]
+        }
         if page_summary:
             summary["page"] = page_summary
-    sources = _summarize_web_sources(raw.get("sources"))
+    if isinstance(raw.get("error"), dict) and raw["error"].get("code"):
+        summary["error"] = {"code": str(raw["error"]["code"])[:100]}
+    sources = _summarize_web_sources(
+        action["sources"]
+        if isinstance(action, dict) and "sources" in action
+        else raw.get("sources")
+    )
     if sources:
         summary["sources"] = sources
     return summary
@@ -117,9 +138,14 @@ def extract_server_web_tool_calls(message: AIMessage) -> list[dict[str, Any]]:
                 calls.append(_summarize_server_web_call(block))
     server_tool_calls = message.additional_kwargs.get("server_tool_calls")
     if isinstance(server_tool_calls, list):
-        for item in server_tool_calls:
-            if isinstance(item, dict):
-                calls.append(_summarize_server_web_call(item))
+        for step in server_tool_calls:
+            if not isinstance(step, dict) or not isinstance(step.get("calls"), list):
+                continue
+            calls.extend(
+                _summarize_server_web_call(call)
+                for call in step["calls"]
+                if isinstance(call, dict)
+            )
     return calls
 
 

@@ -2,13 +2,17 @@
 
 import asyncio
 import logging
-import os
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from shuiyuan_auto_reply.bootstrap import AppSettings
+from shuiyuan_auto_reply.bootstrap.providers import (
+    MissingCustomChatKey,
+    official_deepseek_credential,
+    profile_chat_secret_name,
+)
 from shuiyuan_auto_reply.bootstrap.settings import DeepSeekApiFormat
 from shuiyuan_auto_reply.features.mention.tool_catalog import (
     OPT_IN_WEB_TOOL_NAMES,
@@ -45,6 +49,7 @@ class ProfileDraftRequest(BaseModel):
     deepseek_web_tools: bool = True
     enabled_web_tools: list[str] = Field(default_factory=list)
     api_key: str | None = None
+    official_api_key: str | None = None
     base_url: str | None = None
 
 
@@ -103,7 +108,8 @@ async def get_profiles(request: Request):
             for name in ("forum_search", "forum_read", "users")
             if configured is not None and name not in configured
         ]
-    vault = request.app.state.container.secret_vault
+    container = request.app.state.container
+    vault = container.secret_vault
     for profile in profiles:
         for value in (profile["draft"], profile["active"]):
             value["provider"] = "deepseek"
@@ -120,28 +126,16 @@ async def get_profiles(request: Request):
                 for name in dict.fromkeys(value.get("enabled_web_tools") or [])
                 if name in OPT_IN_WEB_TOOL_NAMES
             ]
-        provider = "deepseek"
-        metadata = (
-            await vault.metadata(f"{profile['scope']}:{provider}")
-            if vault
-            else {"configured": False}
+        key, source = await official_deepseek_credential(
+            container.settings.providers, profile["scope"], vault
         )
-        if metadata.get("configured"):
-            metadata["source"] = "ui"
-        else:
-            environment_value = os.getenv("DEEPSEEK_API_KEY")
-            metadata.update(
-                {
-                    "configured": bool(environment_value),
-                    "source": "environment" if environment_value else None,
-                    "last_four": (
-                        environment_value[-4:] if environment_value else None
-                    ),
-                }
-            )
-        profile["secret"] = metadata
+        profile["secret"] = {
+            "configured": bool(key),
+            "source": source,
+            "last_four": key[-4:] if key else None,
+        }
         profile["web_tools"] = _web_tools_metadata(
-            profile["draft"], deepseek_key_configured=bool(metadata.get("configured"))
+            profile["draft"], deepseek_key_configured=bool(key)
         )
     return profiles
 
@@ -157,7 +151,7 @@ async def save_profile(scope: str, payload: ProfileDraftRequest, request: Reques
     model = (payload.model or DEEPSEEK_VISION_MODEL).strip()
     if not model:
         raise HTTPException(status_code=400, detail="模型名称不能为空")
-    value = payload.model_dump(mode="json", exclude={"api_key"})
+    value = payload.model_dump(mode="json", exclude={"api_key", "official_api_key"})
     value["model"] = model
     value["base_url"] = normalized_base_url(payload.base_url)
     value["fallback_model"] = None
@@ -169,9 +163,15 @@ async def save_profile(scope: str, payload: ProfileDraftRequest, request: Reques
     async with scope_switch_lock(request, scope):
         await state_store(request).get_profile(scope, profile_defaults(scope))
         await state_store(request).save_profile_draft(scope, value)
-        if payload.api_key:
-            await request.app.state.container.secret_vault.set(
-                f"{scope}:{payload.provider}", payload.api_key
+        vault = request.app.state.container.secret_vault
+        if payload.api_key and payload.api_key.strip():
+            await vault.set(
+                profile_chat_secret_name(scope, value["base_url"]),
+                payload.api_key.strip(),
+            )
+        if payload.official_api_key and payload.official_api_key.strip():
+            await vault.set(
+                profile_chat_secret_name(scope), payload.official_api_key.strip()
             )
     return {"status": "saved"}
 
@@ -214,6 +214,8 @@ async def apply_scope_profile(scope: str, request: Request) -> int:
             prepared = await prepare_runtime(
                 scope, profile["draft"], **candidate_options
             )
+        except MissingCustomChatKey as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             logger.warning("候选 Web Runtime 构建失败 (%s)", type(exc).__name__)
             raise HTTPException(status_code=400, detail="Runtime 构建失败") from exc
@@ -221,6 +223,8 @@ async def apply_scope_profile(scope: str, request: Request) -> int:
     if scope == "forum" and prepare_forum is not None:
         try:
             forum_candidate = await prepare_forum(profile["draft"], **candidate_options)
+        except MissingCustomChatKey as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             logger.warning("候选 Forum Runtime 构建失败 (%s)", type(exc).__name__)
             raise HTTPException(status_code=400, detail="Runtime 构建失败") from exc
@@ -274,10 +278,6 @@ async def apply_profile(scope: str, request: Request):
 @router.post("/api/settings/profiles/{scope}/provider-test")
 async def provider_test(scope: str, request: Request):
     profile = await state_store(request).get_profile(scope, profile_defaults(scope))
-    provider = profile["draft"].get("provider", "deepseek")
-    secret = await request.app.state.container.secret_vault.get(f"{scope}:{provider}")
-    if not (secret or os.getenv("DEEPSEEK_API_KEY")):
-        return {"ok": False, "message": "缺少 API Key"}
     candidate = None
     handler = None
     try:
@@ -313,7 +313,7 @@ async def preview_prompt(scope: str, payload: ProfileDraftRequest):
         render_profile,
     )
 
-    value = payload.model_dump(exclude={"api_key"})
+    value = payload.model_dump(exclude={"api_key", "official_api_key"})
     return {
         "template": render_profile(value, scope),
         **profile_metadata(value, scope),
