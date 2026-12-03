@@ -13,7 +13,7 @@ from shuiyuan_auto_reply.bootstrap.providers import (
     MentionProviderFactory,
     apply_profile_endpoint,
 )
-from shuiyuan_auto_reply.bootstrap.settings import AppSettings, DeepSeekApiFormat
+from shuiyuan_auto_reply.bootstrap.settings import AppSettings
 from shuiyuan_auto_reply.features.mention import MentionModel
 from shuiyuan_auto_reply.infrastructure.llm import LegacyMentionChatBackend
 from shuiyuan_auto_reply.infrastructure.persistence import (
@@ -42,32 +42,25 @@ def _forum_profile_defaults(settings: AppSettings, persona: str) -> dict:
         "system_prompt": prompt,
         "enabled_tools": None,
         "disabled_mcp_tools": [],
+        "deepseek_web_tools": True,
+        "enabled_web_tools": [],
     }
 
 
 async def _forum_provider_settings(
     settings: AppSettings, store, vault: LocalSecretVault, profile: dict
 ):
-    selected_config = await store.active_model_config("forum")
-    provider = "deepseek"
     effective = replace(
         settings.providers,
-        mention_provider=provider,
+        mention_provider="deepseek",
         deepseek_model=DEEPSEEK_VISION_MODEL,
-        deepseek_api_format=DeepSeekApiFormat(
-            profile.get("api_format", settings.providers.deepseek_api_format.value)
-        ),
     )
-    secret = await vault.get(f"forum:{provider}") if selected_config is None else None
-    if secret:
-        effective = replace(effective, deepseek_api_key=secret)
     return await apply_profile_endpoint(
         effective,
         "forum",
         profile,
         store=store,
         vault=vault,
-        model_config=selected_config,
     )
 
 

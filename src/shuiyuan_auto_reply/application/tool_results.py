@@ -71,7 +71,7 @@ class TurnResults:
         for identity, record in source_records(value):
             kind = (
                 "full"
-                if tool in {"forum_read", "web_read", "get_chuangka_menu"}
+                if tool in {"forum_read", "web_fetch", "get_chuangka_menu"}
                 else "summary"
             )
             existing = self.evidence.get(identity)

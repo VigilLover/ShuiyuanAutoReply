@@ -42,7 +42,7 @@ from .providers import (
     MentionProviderFactory,
     apply_profile_endpoint,
 )
-from .settings import AppSettings, DeepSeekApiFormat, ProviderSettings
+from .settings import AppSettings, ProviderSettings
 
 DEEPSEEK_VISION_MODEL = "deepseek-flash"
 
@@ -218,43 +218,25 @@ class ApplicationContainer:
             "system_prompt": prompt,
             "enabled_tools": None,
             "disabled_mcp_tools": [],
+            "deepseek_web_tools": True,
+            "enabled_web_tools": [],
         }
 
     async def _settings_for_profile(
         self, scope: str, profile: dict, *, model_config=USE_ACTIVE_MODEL_CONFIG
     ) -> ProviderSettings:
-        selected_config = model_config
-        if selected_config is USE_ACTIVE_MODEL_CONFIG:
-            selected_config = (
-                await self.state_store.active_model_config(scope)
-                if self.state_store is not None
-                else None
-            )
-        provider = "deepseek"
         settings = replace(
             self.settings.providers,
-            mention_provider=provider,
+            mention_provider="deepseek",
             deepseek_model=DEEPSEEK_VISION_MODEL,
-            deepseek_api_format=DeepSeekApiFormat(
-                profile.get(
-                    "api_format", self.settings.providers.deepseek_api_format.value
-                )
-            ),
         )
-        secret = (
-            await self.secret_vault.get(f"{scope}:{provider}")
-            if self.secret_vault and selected_config is None
-            else None
-        )
-        if secret:
-            settings = replace(settings, deepseek_api_key=secret)
         return await apply_profile_endpoint(
             settings,
             scope,
             profile,
             store=self.state_store,
             vault=self.secret_vault,
-            model_config=selected_config,
+            model_config=model_config,
         )
 
     @classmethod

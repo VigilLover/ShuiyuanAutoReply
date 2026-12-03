@@ -7,10 +7,14 @@ format expects.  See https://api-docs.deepseek.com for the contracts.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from typing import Any, Iterable
+from urllib.parse import urlparse
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.outputs import ChatResult
+from langchain_core.runnables import Runnable
+from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
 
 from shuiyuan_auto_reply.bootstrap.settings import DeepSeekApiFormat, ProviderSettings
@@ -20,6 +24,129 @@ DEEPSEEK_DEFAULT_MODEL = "deepseek-flash"
 # Connection-level retries only; the agent loop owns time budgets and never
 # wants a silent second attempt after a slow request.
 DEEPSEEK_DEFAULT_MAX_RETRIES = 1
+DEEPSEEK_SERVER_WEB_TOOL_TYPES = frozenset({"deepseek_web_search", "deepseek_read_url"})
+DEEPSEEK_SERVER_WEB_TOOLS: tuple[dict[str, str], ...] = (
+    {"type": "deepseek_web_search"},
+    {"type": "deepseek_read_url"},
+)
+
+
+def is_official_deepseek_endpoint(base_url: str | None) -> bool:
+    """Return True when the endpoint targets DeepSeek's official API."""
+    raw = (base_url or "").strip()
+    if not raw:
+        return True
+    try:
+        parsed = urlparse(raw)
+        return (
+            parsed.scheme == "https"
+            and parsed.hostname == "api.deepseek.com"
+            and parsed.port in {None, 443}
+            and parsed.username is None
+            and parsed.password is None
+            and not parsed.query
+            and not parsed.fragment
+        )
+    except ValueError:
+        return False
+
+
+def supports_deepseek_web_tools(base_url: str | None, model_name: str | None) -> bool:
+    """DeepSeek server-side web tools require official api.deepseek.com + flash."""
+    if not is_official_deepseek_endpoint(base_url):
+        return False
+    normalized = (model_name or "").strip().lower()
+    return normalized in {
+        "deepseek-flash",
+        "deepseek-v4-flash",
+    } or normalized.startswith("deepseek-v4-flash-")
+
+
+def _summarize_web_sources(sources: Any) -> list[dict[str, Any]]:
+    if not isinstance(sources, list):
+        return []
+    summarized: list[dict[str, Any]] = []
+    for item in sources[:10]:
+        if not isinstance(item, dict):
+            continue
+        entry = {
+            key: item[key]
+            for key in ("title", "url", "site_name", "published_at", "image_url")
+            if isinstance(item.get(key), str) and item[key]
+        }
+        snippet = item.get("snippet")
+        if snippet:
+            entry["snippet"] = str(snippet)[:200]
+        if entry:
+            summarized.append(entry)
+    return summarized
+
+
+def _summarize_server_web_call(raw: dict[str, Any]) -> dict[str, Any]:
+    """Summarize one server-side web tool call without persisting opaque signatures."""
+    kind = str(raw.get("kind") or "")
+    tool_name = (
+        "deepseek_read_url"
+        if raw.get("type") == "deepseek_read_url" or kind in {"read_link", "read_url"}
+        else "deepseek_web_search"
+    )
+    summary: dict[str, Any] = {
+        "name": tool_name,
+        "status": str(raw.get("status") or "unknown"),
+    }
+    if raw.get("id"):
+        summary["id"] = str(raw["id"])
+    if kind:
+        summary["kind"] = kind
+    action = raw.get("action")
+    if isinstance(action, dict) and action:
+        summary["action"] = {
+            k: v
+            for k, v in action.items()
+            if k in {"type", "query", "queries", "url", "pattern"} and v
+        }
+    queries = raw.get("queries")
+    if isinstance(queries, list) and queries:
+        summary["queries"] = [str(q) for q in queries[:10] if q]
+    page = raw.get("page")
+    if isinstance(page, dict):
+        page_summary = {
+            k: page[k]
+            for k in ("url", "title", "published_at")
+            if isinstance(page.get(k), str) and page[k]
+        }
+        if page_summary:
+            summary["page"] = page_summary
+    if isinstance(raw.get("error"), dict) and raw["error"].get("code"):
+        summary["error"] = {"code": str(raw["error"]["code"])[:100]}
+    sources = _summarize_web_sources(
+        action["sources"]
+        if isinstance(action, dict) and "sources" in action
+        else raw.get("sources")
+    )
+    if sources:
+        summary["sources"] = sources
+    return summary
+
+
+def extract_server_web_tool_calls(message: AIMessage) -> list[dict[str, Any]]:
+    """Extract sanitized DeepSeek server web-tool calls for execution trace events."""
+    calls: list[dict[str, Any]] = []
+    if isinstance(message.content, list):
+        for block in message.content:
+            if isinstance(block, dict) and block.get("type") == "web_search_call":
+                calls.append(_summarize_server_web_call(block))
+    server_tool_calls = message.additional_kwargs.get("server_tool_calls")
+    if isinstance(server_tool_calls, list):
+        for step in server_tool_calls:
+            if not isinstance(step, dict) or not isinstance(step.get("calls"), list):
+                continue
+            calls.extend(
+                _summarize_server_web_call(call)
+                for call in step["calls"]
+                if isinstance(call, dict)
+            )
+    return calls
 
 
 def extract_reasoning_text(message: AIMessage) -> str:
@@ -115,13 +242,95 @@ def tool_output_blocks(content: Any) -> list[dict[str, Any]]:
 
 
 class DeepSeekChatOpenAI(ChatOpenAI):
-    """ChatOpenAI variant that preserves DeepSeek thinking metadata.
+    """ChatOpenAI variant that preserves DeepSeek thinking and web-tool metadata.
 
-    In thinking mode DeepSeek requires assistant ``reasoning_content`` to be sent
-    back on every later Chat Completions request that carries tools. LangChain's
-    generic adapter drops the field, so keep it in ``additional_kwargs`` and
-    re-inject it into the payload.
+    * Passes through DeepSeek server-side web tools (``deepseek_web_search``,
+      ``deepseek_read_url``) alongside function tools for both API formats.
+    * In Chat Completions thinking mode, DeepSeek requires assistant
+      ``reasoning_content`` and ``server_tool_calls`` to be sent back on later
+      requests. LangChain's generic adapter drops those extension fields, so keep
+      them in ``additional_kwargs`` and re-inject them into the payload.
     """
+
+    def bind_tools(
+        self,
+        tools: Sequence[dict[str, Any] | type | Callable | BaseTool],
+        *,
+        tool_choice: dict | str | bool | None = None,
+        strict: bool | None = None,
+        parallel_tool_calls: bool | None = None,
+        response_format: Any = None,
+        **kwargs: Any,
+    ) -> Runnable:
+        server_tools: list[dict[str, Any]] = []
+        client_tools: list[Any] = []
+        for tool in tools:
+            if (
+                isinstance(tool, dict)
+                and tool.get("type") in DEEPSEEK_SERVER_WEB_TOOL_TYPES
+            ):
+                server_tools.append(tool)
+            else:
+                client_tools.append(tool)
+
+        if not server_tools:
+            return super().bind_tools(
+                client_tools,
+                tool_choice=tool_choice,
+                strict=strict,
+                parallel_tool_calls=parallel_tool_calls,
+                response_format=response_format,
+                **kwargs,
+            )
+
+        for tool in client_tools:
+            if isinstance(tool, dict) and tool.get("type") == "web_search":
+                raise ValueError(
+                    "deepseek_web_search cannot be mixed with legacy web_search"
+                )
+        if (
+            isinstance(tool_choice, str)
+            and tool_choice in DEEPSEEK_SERVER_WEB_TOOL_TYPES
+        ):
+            raise ValueError(
+                f"tool_choice cannot target server web tool {tool_choice!r}"
+            )
+        if isinstance(tool_choice, dict):
+            chosen_name = tool_choice.get("name") or (
+                (tool_choice.get("function") or {}).get("name")
+                if isinstance(tool_choice.get("function"), dict)
+                else None
+            )
+            if (
+                tool_choice.get("type") in DEEPSEEK_SERVER_WEB_TOOL_TYPES
+                or chosen_name in DEEPSEEK_SERVER_WEB_TOOL_TYPES
+            ):
+                raise ValueError("tool_choice cannot target DeepSeek server web tools")
+
+        bound = super().bind_tools(
+            client_tools,
+            tool_choice=tool_choice,
+            strict=strict,
+            parallel_tool_calls=parallel_tool_calls,
+            response_format=response_format,
+            **kwargs,
+        )
+        formatted_server_tools = [
+            (
+                {"type": tool["type"]}
+                if self.use_responses_api
+                else {
+                    "type": tool["type"],
+                    "name": tool.get("name") or tool["type"],
+                }
+            )
+            for tool in server_tools
+        ]
+        bound_kwargs = dict(bound.kwargs)
+        bound_kwargs["tools"] = (
+            list(bound_kwargs.get("tools") or []) + formatted_server_tools
+        )
+        return self.bind(**bound_kwargs)
 
     def _get_request_payload(
         self,
@@ -132,6 +341,8 @@ class DeepSeekChatOpenAI(ChatOpenAI):
     ) -> dict:
         messages = self._convert_input(input_).to_messages()
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        if self._use_responses_api({**self._default_params, **kwargs}):
+            return payload
 
         if "max_completion_tokens" in payload:
             payload["max_tokens"] = payload.pop("max_completion_tokens")
@@ -148,11 +359,10 @@ class DeepSeekChatOpenAI(ChatOpenAI):
                 payload_message["content"] = source_message.content
             if not isinstance(source_message, AIMessage):
                 continue
-            reasoning_content = source_message.additional_kwargs.get(
-                "reasoning_content"
-            )
-            if reasoning_content and "reasoning_content" not in payload_message:
-                payload_message["reasoning_content"] = reasoning_content
+            for field_name in ("reasoning_content", "server_tool_calls"):
+                value = source_message.additional_kwargs.get(field_name)
+                if value and field_name not in payload_message:
+                    payload_message[field_name] = value
 
         return payload
 
@@ -164,19 +374,20 @@ class DeepSeekChatOpenAI(ChatOpenAI):
         response_dict = (
             response if isinstance(response, dict) else response.model_dump()
         )
-        reasoning_by_index = [
-            (choice.get("message") or {}).get("reasoning_content")
-            for choice in response_dict.get("choices", [])
+        choices = response_dict.get("choices") or []
+        chat_extras = [
+            {
+                key: (choice.get("message") or {}).get(key)
+                for key in ("reasoning_content", "server_tool_calls", "annotations")
+                if (choice.get("message") or {}).get(key)
+            }
+            for choice in choices
         ]
 
         result = super()._create_chat_result(response, generation_info)
-        for generation, reasoning_content in zip(
-            result.generations, reasoning_by_index, strict=False
-        ):
-            if reasoning_content:
-                generation.message.additional_kwargs["reasoning_content"] = (
-                    reasoning_content
-                )
+        for generation, extras in zip(result.generations, chat_extras, strict=False):
+            for key, value in extras.items():
+                generation.message.additional_kwargs[key] = value
         return result
 
 
@@ -186,7 +397,7 @@ def build_chat_model(
     settings: ProviderSettings | None = None,
     *,
     effort: str | None = None,
-) -> ChatOpenAI:
+) -> DeepSeekChatOpenAI:
     """Build the DeepSeek client for the configured API format.
 
     ``effort`` overrides the investigation effort from settings so the caller
@@ -218,7 +429,7 @@ def build_chat_model(
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
-        return ChatOpenAI(**kwargs)
+        return DeepSeekChatOpenAI(**kwargs)
 
     kwargs = {
         **common_kwargs,

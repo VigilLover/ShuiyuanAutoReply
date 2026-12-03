@@ -4,7 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
-import re
+import os
 import uuid
 from typing import Any, List, Literal, Tuple
 from urllib.parse import urlparse
@@ -19,8 +19,11 @@ from shuiyuan_auto_reply.application.retrieval_control import (
     SEARCH_TOOLS,
     signature,
 )
-from shuiyuan_auto_reply.application.tool_results import current_turn
+from shuiyuan_auto_reply.application.tool_results import cached_query, current_turn
 from shuiyuan_auto_reply.domain import GeneratedImageArtifact
+from shuiyuan_auto_reply.infrastructure.tools import DeepSeekSearchClient
+from shuiyuan_auto_reply.infrastructure.tools.deepseek_search import MAX_FETCH_URL_CHARS
+from shuiyuan_auto_reply.infrastructure.tools.public_http import public_host
 
 from .context_budget import project_messages
 from .graph_state import MentionGraphState
@@ -28,6 +31,42 @@ from .image_generation import ImageGenerationService, image_timeout_seconds
 from .mention_multimodal import SHUIYUAN_HOSTS, ImageInspectResult
 from .shuiyuan_tools_wrapper import ShuiyuanToolsWrapper
 from .tool_catalog import FORUM_TOOL_NAMES
+
+
+class ForumWebUrlError(ValueError):
+    code = "use_forum_tools"
+
+
+def _external_web_url(url: str) -> str:
+    normalized = url.strip()
+    if not normalized or len(normalized) > MAX_FETCH_URL_CHARS:
+        raise ValueError(f"URL 长度须在 1 至 {MAX_FETCH_URL_CHARS} 字符之间")
+    if public_host(normalized) in SHUIYUAN_HOSTS:
+        raise ForumWebUrlError("水源社区内容请用 forum_read 或 users 读取")
+    return normalized
+
+
+def _web_image_result(url: str, *, load: bool) -> tuple[str, ImageInspectResult | None]:
+    payload = {
+        "status": "ok",
+        "items": [
+            {
+                "ref": url,
+                "url": url,
+                "media": [{"ref": "image-1", "url": url, "loaded": False}],
+            }
+        ],
+    }
+    return (
+        json.dumps(payload, ensure_ascii=False),
+        (
+            ImageInspectResult(
+                image_urls=[url], source="web_search", description="网页图片"
+            )
+            if load
+            else None
+        ),
+    )
 
 
 def mcp_text_content(value: Any) -> str:
@@ -103,312 +142,10 @@ class ToolsRuntimeMixin:
         return mcp_tools
 
     def _consolidate_mcp_tools(self, tools: list[BaseTool]) -> list[BaseTool]:
-        """Expose concise public-data tools; omit reply-irrelevant utilities."""
+        """Expose domain-specific MCP tools (e.g. ChuangKa menu); omit legacy web tools."""
         by_name = {tool.name: tool for tool in tools}
-        search = by_name.get("web_search")
-        image_search = by_name.get("image_search")
-        fetch = by_name.get("fetch_webpage_content")
         chuangka_menu = by_name.get("get_chuangka_menu")
         result: list[BaseTool] = []
-
-        if search or image_search:
-
-            async def web_search(
-                query: str,
-                kind: Literal["text", "news", "images"] = "text",
-                max_results: int = 5,
-                include_domains: list[str] | None = None,
-                exclude_domains: list[str] | None = None,
-            ) -> Any:
-                """搜索公网网页、新闻或图片。
-
-                何时用：问题涉及站外的事实、资讯或需要找图片素材时；水源社区内容不要
-                用它，改用 forum_search。
-                参数要点：kind="text" 普通网页，"news" 时效新闻，"images" 找图；
-                include_domains/exclude_domains 限定站点；max_results 1–10。
-                返回：items 为结果（ref/url、title、text 摘要、published_at 若有）；
-                图片结果带 media 引用。摘要不等于正文，需要细节时用 web_read 读页面。
-                """
-                try:
-                    if not query.strip():
-                        raise ValueError("query must not be empty")
-                    if not 1 <= max_results <= 10:
-                        raise ValueError("max_results must be between 1 and 10")
-                    allowed_kinds = getattr(
-                        self, "_web_search_kinds", {"text", "news", "images"}
-                    )
-                    if kind not in allowed_kinds:
-                        return {
-                            "status": "error",
-                            "code": "disabled_kind",
-                            "message": f"web_search kind is disabled: {kind}",
-                            "retryable": False,
-                        }
-                    target = image_search if kind == "images" else search
-                    if target is None:
-                        return {
-                            "status": "error",
-                            "code": "unsupported_kind",
-                            "message": f"web_search kind is unavailable: {kind}",
-                            "retryable": False,
-                        }
-                    args: dict[str, Any] = {
-                        "query": query,
-                        "max_results": max_results,
-                    }
-                    if kind == "news":
-                        args["category"] = "news"
-                    if include_domains:
-                        args["include_domains"] = include_domains
-                    if exclude_domains:
-                        args["exclude_domains"] = exclude_domains
-                    raw_value = mcp_text_content(await target.ainvoke(args))
-                    try:
-                        value = json.loads(raw_value)
-                    except ValueError:
-                        return {
-                            "status": "ok",
-                            "items": [{"text": raw_value[:6000]}],
-                        }
-                    rows = (
-                        value.get("results", value.get("items", []))
-                        if isinstance(value, dict)
-                        else value
-                    )
-                    if not isinstance(rows, list):
-                        rows = [rows]
-                    items = []
-                    for row in rows[:max_results]:
-                        if not isinstance(row, dict):
-                            items.append({"text": str(row)[:600]})
-                            continue
-                        url = row.get("url") or row.get("image")
-                        item = {
-                            "ref": url,
-                            "url": url,
-                            "title": str(row.get("title", ""))[:160],
-                            "text": str(
-                                row.get("snippet") or row.get("description") or ""
-                            )[:500],
-                            "published_at": row.get("published_at") or None,
-                        }
-                        if kind == "images" and url:
-                            item["media"] = [
-                                {
-                                    "ref": f"web-image-{len(items) + 1}",
-                                    "url": url,
-                                }
-                            ]
-                        item = {
-                            key: field
-                            for key, field in item.items()
-                            if field not in (None, "", [], {})
-                        }
-                        items.append(item or {"text": str(row)[:600]})
-                    return {"status": "ok", "items": items}
-                except Exception as exc:
-                    return ShuiyuanToolsWrapper._error(exc)
-
-            result.append(
-                StructuredTool.from_function(coroutine=web_search, name="web_search")
-            )
-
-        if fetch:
-
-            async def web_read(
-                url: str = "",
-                cursor: str | None = None,
-                max_length: int = 8000,
-                images: Literal["auto", "none"] = "none",
-                mode: Literal["auto", "document", "json", "raw"] = "auto",
-                query: str | None = None,
-                json_path: str | None = None,
-                fields: list[str] | None = None,
-                max_results: int = 20,
-            ) -> tuple[str, ImageInspectResult | None]:
-                """读取一个公网网页并返回清洗后的正文。
-
-                何时用：web_search 给出的页面需要看正文，或用户直接给了外站链接时。
-                水源社区地址（shuiyuan.sjtu.edu.cn）不能用它，改用 forum_read。
-                参数要点：query 只保留包含关键词的段落；JSON 接口可用 json_path 和
-                fields 只取需要的字段；正文过长时用返回的 next_cursor 继续读。
-                返回：items[0] 含 content（轻量 Markdown）、page_start，以及页面 title、
-                published_at（若页面声明）；直接图片链接只返回 media 引用，images="auto"
-                时才加载图片。
-                """
-                try:
-                    if not 1 <= max_length <= 12000:
-                        raise ValueError("max_length must be between 1 and 12000")
-                    if not 1 <= max_results <= 100:
-                        raise ValueError("max_results must be between 1 and 100")
-                    offset = 0
-                    if cursor:
-                        state = ShuiyuanToolsWrapper._resume(cursor, "web_read")
-                        if url and url != state["url"]:
-                            raise ValueError(
-                                "Cursor URL conflicts with the supplied URL"
-                            )
-                        requested = {
-                            "mode": mode,
-                            "query": query,
-                            "json_path": json_path,
-                            "fields": fields,
-                            "max_results": max_results,
-                        }
-                        defaults = {
-                            "mode": "auto",
-                            "query": None,
-                            "json_path": None,
-                            "fields": None,
-                            "max_results": 20,
-                        }
-                        for key, value in requested.items():
-                            if value != defaults[key] and value != state[key]:
-                                raise ValueError(
-                                    f"Cursor extraction option conflicts: {key}"
-                                )
-                        url, offset = state["url"], state["offset"]
-                        mode = state["mode"]
-                        query = state["query"]
-                        json_path = state["json_path"]
-                        fields = state["fields"]
-                        max_results = state["max_results"]
-                    if not url.strip():
-                        raise ValueError("url must not be empty")
-                    if urlparse(url).netloc.lower() in SHUIYUAN_HOSTS:
-                        return (
-                            json.dumps(
-                                {
-                                    "status": "error",
-                                    "code": "use_forum_tools",
-                                    "message": "水源社区内容需要登录，web_read 读不到",
-                                    "hint": "用 forum_read（topic_id+post_number 或 post_id）"
-                                    "读取帖子；用户头像和帖内图片通过 users / forum_read 加载",
-                                    "retryable": False,
-                                },
-                                ensure_ascii=False,
-                            ),
-                            None,
-                        )
-                    image_url = bool(
-                        re.search(r"\.(?:png|jpe?g|gif|webp)(?:\?|$)", url, re.I)
-                    )
-                    if image_url:
-                        payload = {
-                            "status": "ok",
-                            "items": [
-                                {
-                                    "ref": url,
-                                    "url": url,
-                                    "media": [
-                                        {
-                                            "ref": "image-1",
-                                            "url": url,
-                                            "loaded": images != "none",
-                                        }
-                                    ],
-                                }
-                            ],
-                        }
-                        return (
-                            json.dumps(payload, ensure_ascii=False),
-                            (
-                                ImageInspectResult(
-                                    image_urls=[url], description="网页图片"
-                                )
-                                if images != "none"
-                                else None
-                            ),
-                        )
-                    value = await fetch.ainvoke(
-                        {
-                            "url": url,
-                            "max_length": max_length,
-                            "start_index": offset,
-                            "mode": mode,
-                            "query": query,
-                            "json_path": json_path,
-                            "fields": fields,
-                            "max_results": max_results,
-                        }
-                    )
-                    raw_value = mcp_text_content(value)
-                    try:
-                        decoded = json.loads(raw_value)
-                    except ValueError:
-                        decoded = None
-                    envelope = (
-                        decoded
-                        if isinstance(decoded, dict)
-                        and decoded.get("status") in {"ok", "error"}
-                        else None
-                    )
-                    if envelope and envelope.get("status") == "error":
-                        return json.dumps(envelope, ensure_ascii=False), None
-                    if envelope:
-                        text = str(envelope.get("content", ""))
-                        page_start = int(envelope.get("start_index", offset))
-                        upstream_more = bool(envelope.get("truncated"))
-                        next_offset = envelope.get("next_start_index")
-                        source_url = str(envelope.get("url") or url)
-                    else:
-                        text = raw_value[:max_length]
-                        page_start = offset
-                        upstream_more = len(raw_value) >= max_length
-                        next_offset = offset + len(text) if upstream_more else None
-                        source_url = url
-                    payload = {
-                        "status": "ok",
-                        "items": [
-                            {
-                                "ref": source_url,
-                                "url": source_url,
-                                "content": text,
-                                "page_start": page_start,
-                            }
-                        ],
-                    }
-                    if envelope:
-                        for key in ("title", "published_at"):
-                            if envelope.get(key):
-                                payload["items"][0][key] = envelope[key]
-                        for key in (
-                            "content_type",
-                            "mode",
-                            "matched_count",
-                            "warnings",
-                        ):
-                            if envelope.get(key) not in (None, "", [], {}):
-                                payload[key] = envelope[key]
-                    if upstream_more:
-                        payload["next_cursor"] = ShuiyuanToolsWrapper._cursor(
-                            {
-                                "kind": "web_read",
-                                "url": url,
-                                "offset": int(next_offset),
-                                "mode": mode,
-                                "query": query,
-                                "json_path": json_path,
-                                "fields": fields,
-                                "max_results": max_results,
-                            }
-                        )
-                    return json.dumps(payload, ensure_ascii=False), None
-                except Exception as exc:
-                    return (
-                        json.dumps(
-                            ShuiyuanToolsWrapper._error(exc), ensure_ascii=False
-                        ),
-                        None,
-                    )
-
-            result.append(
-                StructuredTool.from_function(
-                    coroutine=web_read,
-                    name="web_read",
-                    response_format="content_and_artifact",
-                )
-            )
 
         if chuangka_menu:
 
@@ -532,6 +269,171 @@ class ToolsRuntimeMixin:
                 )
             )
         return result
+
+    def _deepseek_search_api_key(self) -> str:
+        settings = getattr(self, "provider_settings", None)
+        key = (getattr(settings, "deepseek_search_api_key", None) or "").strip()
+        return key or (os.getenv("DEEPSEEK_API_KEY") or "").strip()
+
+    def _load_web_image_tool(self) -> StructuredTool:
+        async def load_web_image(url: str) -> tuple[str, ImageInspectResult | None]:
+            """载入一张选定的公网图片，供查看或在回复中展示。
+
+            使用 DeepSeek 联网结果的 image_url 或用户明确提供的图片直链。
+            有 [图N] 才表示图片已载入。水源图片通过 forum_read 或 users 载入。
+            """
+            try:
+                return _web_image_result(_external_web_url(url), load=True)
+            except ValueError as exc:
+                return (
+                    json.dumps(ShuiyuanToolsWrapper._error(exc), ensure_ascii=False),
+                    None,
+                )
+
+        return StructuredTool.from_function(
+            coroutine=load_web_image, response_format="content_and_artifact"
+        )
+
+    def _load_web_tools(self) -> List[StructuredTool]:
+        """Expose standalone DeepSeek Search & Fetch tools for opt-in use."""
+        client = getattr(self, "_deepseek_search_client", None) or DeepSeekSearchClient(
+            api_key=self._deepseek_search_api_key()
+        )
+
+        async def web_search(
+            query: str,
+            count: int = 10,
+            ori_question: str | None = None,
+            need_content: bool = False,
+        ) -> dict[str, Any]:
+            """使用 DeepSeek 网页搜索接口检索公网网页。
+
+            何时用：问题涉及站外事实或资讯时；水源社区内容不要用它，改用
+            forum_search。
+            参数要点：query 1–128 字，支持 site:、-site: 和引号语法；count 1–20；
+            ori_question 可填用户原始问题辅助意图理解；need_content=true 时尝试直接
+            附带网页正文。
+            返回：items 为结构化结果（ref/url、title、text 摘要、site_name、
+            published_at 及可选 content）。需要完整正文时用 web_fetch 读取。
+            """
+            try:
+                normalized_query = query.strip()
+                if not normalized_query:
+                    raise ValueError("query must not be empty")
+                if len(normalized_query) > 128:
+                    raise ValueError("query must be at most 128 characters")
+                if not 1 <= count <= 20:
+                    raise ValueError("count must be between 1 and 20")
+                response = await client.search(
+                    query=normalized_query,
+                    count=count,
+                    ori_question=ori_question,
+                    need_content=need_content,
+                )
+                items = []
+                for row in (response.get("results") or [])[:count]:
+                    if not isinstance(row, dict):
+                        continue
+                    url = str(row.get("url") or "").strip()
+                    summary = str(
+                        row.get("summary") or row.get("snippet") or ""
+                    ).strip()
+                    item: dict[str, Any] = {
+                        "ref": url,
+                        "url": url,
+                        "title": str(row.get("title") or "")[:200],
+                        "text": summary[:1000],
+                        "site_name": str(row.get("site_name") or "")[:80],
+                        "published_at": row.get("date") or None,
+                    }
+                    if need_content and row.get("content"):
+                        item["content"] = str(row["content"])[:4000]
+                    clean = {
+                        key: field
+                        for key, field in item.items()
+                        if field not in (None, "", [], {})
+                    }
+                    if clean:
+                        items.append(clean)
+                return {"status": "ok", "items": items}
+            except Exception as exc:
+                return ShuiyuanToolsWrapper._error(exc)
+
+        async def web_fetch(
+            url: str = "",
+            cursor: str | None = None,
+            max_length: int = 8000,
+            images: Literal["auto", "none"] = "none",
+        ) -> tuple[str, ImageInspectResult | None]:
+            """读取一个公网网页的 Markdown 正文或加载外链图片。
+
+            何时用：web_search 给出的页面需要看完整正文，或用户直接给了外站链接／
+            图片直链时。水源社区地址（shuiyuan.sjtu.edu.cn）不能用它，改用 forum_read。
+            参数要点：传 url 读取网页；正文过长时用返回的 next_cursor 续读（不重复
+            扣费）；直接图片链接仅在传入 images="auto" 时加载到视觉上下文。
+            返回：items[0] 含 ref/url、title、content（Markdown）与 page_start；
+            直接图片链接只返回 media 引用。
+            """
+            try:
+                if not 1 <= max_length <= 12000:
+                    raise ValueError("max_length must be between 1 and 12000")
+                offset = 0
+                if cursor:
+                    state = ShuiyuanToolsWrapper._resume(cursor, "web_fetch")
+                    if url and url.strip() != state["url"]:
+                        raise ValueError("Cursor URL conflicts with the supplied URL")
+                    url, offset = state["url"], int(state["offset"])
+                normalized_url = _external_web_url(url)
+                if (
+                    urlparse(normalized_url)
+                    .path.lower()
+                    .endswith((".png", ".jpg", ".jpeg", ".gif", ".webp"))
+                ):
+                    return _web_image_result(normalized_url, load=images != "none")
+                fetched = await cached_query(
+                    f"web_fetch:{normalized_url}",
+                    lambda: client.fetch(normalized_url),
+                )
+                full_content = str(fetched.get("content") or "")
+                title = str(fetched.get("title") or "")
+                source_url = str(fetched.get("url") or normalized_url)
+                text = full_content[offset : offset + max_length]
+                next_offset = offset + len(text)
+                payload: dict[str, Any] = {
+                    "status": "ok",
+                    "items": [
+                        {
+                            "ref": source_url,
+                            "url": source_url,
+                            "content": text,
+                            "page_start": offset,
+                            **({"title": title} if title else {}),
+                        }
+                    ],
+                }
+                if next_offset < len(full_content):
+                    payload["next_cursor"] = ShuiyuanToolsWrapper._cursor(
+                        {
+                            "kind": "web_fetch",
+                            "url": source_url,
+                            "offset": next_offset,
+                        }
+                    )
+                return json.dumps(payload, ensure_ascii=False), None
+            except Exception as exc:
+                return (
+                    json.dumps(ShuiyuanToolsWrapper._error(exc), ensure_ascii=False),
+                    None,
+                )
+
+        return [
+            StructuredTool.from_function(coroutine=web_search, name="web_search"),
+            StructuredTool.from_function(
+                coroutine=web_fetch,
+                name="web_fetch",
+                response_format="content_and_artifact",
+            ),
+        ]
 
     def _load_shuiyuan_tools(self) -> List[StructuredTool]:
         """Expose one model-facing tool per forum capability."""

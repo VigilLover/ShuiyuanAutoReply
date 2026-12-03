@@ -2,7 +2,7 @@ import importlib.util
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPECTED_SIMPLEMCP_REVISION = "2edbc7100842aeeb92fb3fdfa141695bb34bb7a0"
+EXPECTED_SIMPLEMCP_REVISION = "0901b907ffe0d3c130ead7819a64dba89879ca15"
 
 
 def _prepare_sources_module():
@@ -36,3 +36,14 @@ def test_mcp_image_runs_the_canonical_vendored_server():
 def test_no_production_fetch_overlay_remains():
     assert not (ROOT / "deploy/mcp/fetch.py").exists()
     assert not (ROOT / "deploy/mcp/server.py").exists()
+
+
+def test_mcp_requirements_drop_legacy_web_search_dependencies():
+    req_in = (ROOT / "deploy/mcp/requirements.in").read_text()
+    req_lock = (ROOT / "deploy/mcp/requirements.lock").read_text()
+
+    assert "aiohttp==3.13.3" in req_in
+    assert "mcp==1.27.0" in req_in
+    for removed in ("ddgs", "beautifulsoup4", "requests"):
+        assert removed not in req_in
+        assert f"{removed}==" not in req_lock

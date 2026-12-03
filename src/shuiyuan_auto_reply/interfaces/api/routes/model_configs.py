@@ -11,6 +11,16 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from shuiyuan_auto_reply.bootstrap import AppSettings
+from shuiyuan_auto_reply.bootstrap.providers import (
+    MissingCustomChatKey,
+    official_deepseek_credential,
+)
+from shuiyuan_auto_reply.infrastructure.llm.deepseek import (
+    is_official_deepseek_endpoint,
+)
+from shuiyuan_auto_reply.infrastructure.persistence.model_configs import (
+    endpoint_origin,
+)
 from shuiyuan_auto_reply.infrastructure.persistence.model_configs import (
     secret_name as model_config_secret_name,
 )
@@ -47,6 +57,7 @@ class ModelConfigProbeRequest(BaseModel):
     api_key: str | None = None
     model: str | None = None
     config_id: str | None = None
+    scope: Literal["web", "forum"] = "web"
 
 
 class ModelConfigActivateRequest(BaseModel):
@@ -61,7 +72,9 @@ async def list_provider_models(base_url: str, api_key: str | None) -> list[str]:
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     timeout = aiohttp.ClientTimeout(total=PROBE_TIMEOUT_SECONDS)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(f"{url}/models", headers=headers) as response:
+        async with session.get(
+            f"{url}/models", headers=headers, allow_redirects=False
+        ) as response:
             if response.status != 200:
                 raise ValueError(f"HTTP {response.status}")
             payload = await response.json(content_type=None)
@@ -224,17 +237,37 @@ async def probe_model_config(payload: ModelConfigProbeRequest, request: Request)
     """Check that an endpoint answers and that the key is accepted."""
     vault = request.app.state.container.secret_vault
     api_key = (payload.api_key or "").strip()
-    if not api_key and payload.config_id and vault is not None:
-        api_key = (
-            await vault.get(model_config_secret_name(payload.config_id)) or ""
-        ).strip()
-    if not api_key:
-        env_name = (
-            "IMAGE_GEN_API_KEY" if payload.kind == "image" else "DEEPSEEK_API_KEY"
-        )
-        api_key = (os.getenv(env_name) or "").strip()
     try:
-        models = await list_provider_models(payload.base_url, api_key or None)
+        target = normalized_base_url(payload.base_url)
+        origin = endpoint_origin(target)
+        if not origin:
+            raise ValueError("Base URL 缺少有效主机或包含凭据")
+        if not api_key and payload.config_id and vault is not None:
+            async with scope_switch_lock(request, "web"):
+                existing = await state_store(request).model_config(payload.config_id)
+                if (
+                    existing
+                    and existing["kind"] == payload.kind
+                    and endpoint_origin(existing["base_url"]) == origin
+                ):
+                    api_key = (
+                        await vault.get(model_config_secret_name(payload.config_id))
+                        or ""
+                    ).strip()
+        if (
+            not api_key
+            and payload.kind == "chat"
+            and is_official_deepseek_endpoint(target)
+        ):
+            settings = request.app.state.container.settings.providers
+            api_key, _ = await official_deepseek_credential(
+                settings, payload.scope, vault
+            )
+        if not api_key and payload.kind == "image":
+            image_origin = endpoint_origin(os.getenv("IMAGE_GEN_API_URL", "").strip())
+            if origin == image_origin:
+                api_key = (os.getenv("IMAGE_GEN_API_KEY") or "").strip()
+        models = await list_provider_models(target, api_key or None)
     except HTTPException as exc:
         return {
             "ok": False,
@@ -311,6 +344,8 @@ async def activate_model_config(
                 forum_candidate = await container.prepare_forum_runtime_profile(
                     draft, model_config=config
                 )
+        except MissingCustomChatKey as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
             logger.warning("候选 %s Runtime 构建失败 (%s)", scope, type(exc).__name__)
             raise HTTPException(status_code=400, detail="Runtime 构建失败") from exc

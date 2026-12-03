@@ -48,6 +48,7 @@ const stageLabels: Record<string, string> = {
   'model.prompt_prepared': '准备模型输入',
   'model.started': '等待模型',
   'model.reasoning': '已收到模型思考',
+  'model.web_tools': '服务端联网搜索',
   'model.completed': '模型响应完成',
   'model.failed': '模型响应无效或调用失败',
   'tool.started': '调用工具',
@@ -216,6 +217,7 @@ const stopLabel = computed(() => summary.value.stopReason ? (STOP_REASON_LABELS[
                     <em v-if="step.elapsed !== undefined">{{ formatSeconds(step.elapsed) }}</em>
                     <em v-if="step.status === 'failed'" class="run-tool-failed">失败</em>
                     <em v-else-if="step.status === 'running'" class="run-tool-running">运行中</em>
+                    <em v-else-if="step.status === 'unknown'">状态未确认</em>
                   </span>
                   <PhCaretRight class="step-caret" :size="12" />
                 </summary>

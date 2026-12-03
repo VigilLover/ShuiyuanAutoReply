@@ -367,7 +367,9 @@ def test_forum_revision_and_active_endpoint_change_together(runtime_api):
     config_id = runtime_api.post(
         "/api/settings/model-configs",
         json=sample(
-            base_url="https://forum.example/v1", model="forum-model", api_key=None
+            base_url="https://forum.example/v1",
+            model="forum-model",
+            api_key="sk-forum-gateway",
         ),
     ).json()["id"]
     response = runtime_api.post(
@@ -396,7 +398,8 @@ def test_forum_revision_and_active_endpoint_change_together(runtime_api):
     )
     assert effective.mention_base_url == "https://forum.example/v1"
     assert effective.deepseek_model == "forum-model"
-    assert effective.deepseek_api_key == "sk-default-0000"
+    assert effective.deepseek_api_key == "sk-forum-gateway"
+    assert effective.deepseek_search_api_key == "sk-default-0000"
 
 
 def test_web_runtime_recovers_selected_endpoint_after_restart(runtime_api):
@@ -445,9 +448,20 @@ def test_restore_default_draft_switches_only_when_applied(runtime_api):
     )
 
 
-def test_custom_without_key_uses_environment_not_default_ui_key(runtime_api):
+def test_custom_without_key_cannot_reuse_official_credentials(runtime_api):
     container = runtime_api.app.state.container
-    asyncio.run(container.secret_vault.set("web:deepseek", "sk-web-ui"))
+    profile = next(
+        item
+        for item in runtime_api.get("/api/settings/profiles").json()
+        if item["scope"] == "web"
+    )
+    assert (
+        runtime_api.put(
+            "/api/settings/profiles/web/draft",
+            json={**profile["draft"], "official_api_key": "sk-web-ui"},
+        ).status_code
+        == 200
+    )
     config_id = runtime_api.post(
         "/api/settings/model-configs",
         json=sample(api_key=None, base_url="https://no-key.example/v1"),
@@ -455,11 +469,8 @@ def test_custom_without_key_uses_environment_not_default_ui_key(runtime_api):
     custom = runtime_api.post(
         f"/api/settings/model-configs/{config_id}/activate", json={"scope": "web"}
     )
-    assert custom.status_code == 200, custom.text
-    assert (
-        runtime_model(runtime_api).llm.openai_api_key.get_secret_value()
-        == "sk-default-0000"
-    )
+    assert custom.status_code == 400, custom.text
+    assert "专用 API Key" in custom.json()["detail"]
 
     default = runtime_api.post(
         "/api/settings/model-configs/default/activate", json={"scope": "web"}
@@ -468,6 +479,54 @@ def test_custom_without_key_uses_environment_not_default_ui_key(runtime_api):
     assert (
         runtime_model(runtime_api).llm.openai_api_key.get_secret_value() == "sk-web-ui"
     )
+
+
+def test_chat_probe_uses_only_credentials_for_the_target_origin(
+    runtime_api, monkeypatch
+):
+    issued = []
+
+    async def fake_probe(base_url, api_key):
+        issued.append((base_url, api_key))
+        return ["model"]
+
+    monkeypatch.setattr(
+        "shuiyuan_auto_reply.interfaces.api.routes.model_configs.list_provider_models",
+        fake_probe,
+    )
+    entry = sample(base_url="https://chat.example/v1", api_key="sk-gateway")
+    config_id = runtime_api.post("/api/settings/model-configs", json=entry).json()["id"]
+    for target in (
+        "https://other.example/v1",
+        "https://chat.example/v2",
+        "https://api.deepseek.com/v1",
+    ):
+        response = runtime_api.post(
+            "/api/settings/model-configs/probe",
+            json={"kind": "chat", "base_url": target, "config_id": config_id},
+        )
+        assert response.json()["ok"]
+    assert issued == [
+        ("https://other.example/v1", None),
+        ("https://chat.example/v2", "sk-gateway"),
+        ("https://api.deepseek.com/v1", "sk-default-0000"),
+    ]
+
+    updated = runtime_api.put(
+        f"/api/settings/model-configs/{config_id}",
+        json={**entry, "base_url": "https://other.example/v1", "api_key": None},
+    )
+    assert updated.status_code == 200, updated.text
+    response = runtime_api.post(
+        "/api/settings/model-configs/probe",
+        json={
+            "kind": "chat",
+            "base_url": "https://other.example/v1",
+            "config_id": config_id,
+        },
+    )
+    assert response.json()["ok"]
+    assert issued[-1] == ("https://other.example/v1", None)
 
 
 def test_active_configs_cannot_be_edited_or_deleted(api):
@@ -621,7 +680,7 @@ def test_probe_reports_models_and_a_missing_target(api, monkeypatch):
     ).json()
     assert found["ok"] and found["model_present"]
     assert calls == {
-        "base_url": "https://4router.example/v1/",
+        "base_url": "https://4router.example/v1",
         "api_key": "sk-probe",
     }
 
@@ -748,3 +807,52 @@ def test_profile_endpoint_prefers_the_active_configuration(tmp_path):
         ).deepseek_model == ("profile-model")
 
     asyncio.run(scenario())
+
+
+def test_switching_models_preserves_official_search_key_and_toggles_web_tools(
+    runtime_api,
+):
+    vault = runtime_api.app.state.container.secret_vault
+    asyncio.run(vault.set("web:deepseek", "sk-legacy-custom"))
+    default_profile = next(
+        item
+        for item in runtime_api.get("/api/settings/profiles").json()
+        if item["scope"] == "web"
+    )
+    assert default_profile["web_tools"]["server_supported"] is True
+    assert default_profile["web_tools"]["server_active"] is True
+    assert all(t["locked"] for t in default_profile["web_tools"]["manual_tools"])
+    assert runtime_model(runtime_api).uses_deepseek_web_tools is True
+
+    config_id = runtime_api.post(
+        "/api/settings/model-configs",
+        json=sample(
+            base_url="https://custom.example/v1",
+            model="qwen-max",
+            api_key="sk-custom-key",
+        ),
+    ).json()["id"]
+    activated = runtime_api.post(
+        f"/api/settings/model-configs/{config_id}/activate", json={"scope": "web"}
+    )
+    assert activated.status_code == 200, activated.text
+
+    custom_model = runtime_model(runtime_api)
+    assert custom_model.uses_deepseek_web_tools is False
+    assert custom_model.provider_settings.deepseek_api_key == "sk-custom-key"
+    assert custom_model.provider_settings.deepseek_search_api_key == "sk-default-0000"
+
+    custom_profile = next(
+        item
+        for item in runtime_api.get("/api/settings/profiles").json()
+        if item["scope"] == "web"
+    )
+    assert custom_profile["web_tools"]["server_supported"] is False
+    assert custom_profile["web_tools"]["server_active"] is False
+    assert all(not t["locked"] for t in custom_profile["web_tools"]["manual_tools"])
+
+    reverted = runtime_api.post(
+        "/api/settings/model-configs/default/activate", json={"scope": "web"}
+    )
+    assert reverted.status_code == 200, reverted.text
+    assert runtime_model(runtime_api).uses_deepseek_web_tools is True

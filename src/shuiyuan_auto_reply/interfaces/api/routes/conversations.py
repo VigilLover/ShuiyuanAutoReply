@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -12,6 +11,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
+from shuiyuan_auto_reply.bootstrap.providers import official_deepseek_credential
 from shuiyuan_auto_reply.domain import (
     ActorRef,
     AttachmentRef,
@@ -425,11 +425,14 @@ async def delete_managed_conversation(conversation_id: str, request: Request):
     store = state_store(request)
     remote_files = await store.list_provider_files_for_conversation(conversation_id)
     deepseek_key = None
-    vault = getattr(request.app.state.container, "secret_vault", None)
-    if vault is not None:
+    if remote_files:
+        container = request.app.state.container
         scope = "forum" if record.channel == Channel.FORUM.value else "web"
-        deepseek_key = await vault.get(f"{scope}:deepseek")
-    deepseek_key = deepseek_key or os.getenv("DEEPSEEK_API_KEY")
+        deepseek_key, _ = await official_deepseek_credential(
+            container.settings.providers,
+            scope,
+            getattr(container, "secret_vault", None),
+        )
     if deepseek_key:
         client = DeepSeekFilesClient(deepseek_key)
         for remote in remote_files:

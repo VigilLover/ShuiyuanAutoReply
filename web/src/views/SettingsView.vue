@@ -75,6 +75,36 @@ const tools = computed(() => toolsByScope.value[scope.value] || [])
 const mcp = computed(() => mcpByScope.value[scope.value] || { url: null, configured: false, connected: false, error: null, tools: [] })
 
 const current = () => profiles.value.find(item => item.scope === scope.value)
+const webToolsMeta = computed(() => current()?.web_tools || {
+  server_supported: false,
+  server_enabled: true,
+  server_active: false,
+  server_tools: ['deepseek_web_search', 'deepseek_read_url'],
+  deepseek_key_configured: false,
+  manual_tools: [
+    { name: 'web_search', description: 'DeepSeek 官方网页搜索 API（/v1/tools/search）' },
+    { name: 'web_fetch', description: 'DeepSeek 官方网页抓取 API（/v1/tools/fetch，支持外链图片按需加载）' },
+  ],
+})
+const serverWebSupported = computed(() => Boolean(webToolsMeta.value.server_supported))
+const serverWebEnabled = computed(() => current()?.draft?.deepseek_web_tools !== false)
+const serverWebActive = computed(() => serverWebSupported.value && serverWebEnabled.value)
+const manualWebTools = computed(() => webToolsMeta.value.manual_tools || [])
+
+function isManualWebToolEnabled(name: string): boolean {
+  const list = current()?.draft?.enabled_web_tools
+  return Array.isArray(list) && list.includes(name)
+}
+
+function toggleManualWebTool(name: string, event: Event) {
+  const item = current()
+  if (!item || serverWebActive.value) return
+  const checked = (event.target as HTMLInputElement).checked
+  const list = Array.isArray(item.draft.enabled_web_tools) ? [...item.draft.enabled_web_tools] : []
+  item.draft.enabled_web_tools = checked
+    ? Array.from(new Set([...list, name]))
+    : list.filter(entry => entry !== name)
+}
 const chatActive = computed(() => activeEntry('chat', scope.value, modelConfigs.value))
 const imageActive = computed(() => activeEntry('image', 'image', modelConfigs.value))
 const probeModels = computed(() =>
@@ -241,6 +271,7 @@ async function probeConfig() {
       kind: draft.kind,
       base_url: draft.base_url,
       model: draft.model,
+      scope: scope.value,
     }
     if (draft.api_key.trim()) payload.api_key = draft.api_key.trim()
     if (draft.id) payload.config_id = draft.id
@@ -274,6 +305,8 @@ async function activateConfig(entry: ModelConfigEntry, target: 'web' | 'forum' |
       `/api/settings/model-configs/${entry.id}/activate`,
       { method: 'POST', body: JSON.stringify({ scope: target }) },
     )
+    loadedToolScopes.value.clear()
+    loadedMcpScopes.value.clear()
     await Promise.all([load(), conversationsStore.loadBootstrap()])
     const where = target === 'image' ? '生图模型' : target === 'web' ? '网页对话' : '论坛自动回复'
     setStatus(
@@ -297,6 +330,7 @@ async function save(showStatus = true) {
     item.draft.disabled_mcp_tools = mcp.value.tools.filter((tool: any) => !tool.enabled).map((tool: any) => tool.name)
   }
   await api(`/api/settings/profiles/${scope.value}/draft`, { method: 'PUT', body: JSON.stringify(item.draft) })
+  delete item.draft.official_api_key
   snapshotDrafts()
   if (promptView.value === 'preview') await previewPrompt()
   if (showStatus) setStatus('草稿已保存')
@@ -439,7 +473,7 @@ onBeforeUnmount(() => {
                 <span class="eyebrow">{{ scope === 'web' ? '本应用启用 · 网页对话' : '本应用启用 · 论坛自动回复' }}</span>
                 <strong class="config-active-name">{{ chatActive?.name || '—' }}</strong>
                 <small>{{ chatActive?.model }} · {{ endpointHost(chatActive?.base_url) }}</small>
-                <small class="config-key" :class="{ ok: chatActive?.secret?.configured }">{{ keyLabel(chatActive?.secret, { fallback: chatActive?.source === 'custom' }) }}</small>
+                <small class="config-key" :class="{ ok: chatActive?.secret?.configured }">{{ keyLabel(chatActive?.secret) }}</small>
               </div>
               <div class="config-active-card">
                 <span class="eyebrow">全机器人启用 · 生图</span>
@@ -506,16 +540,16 @@ onBeforeUnmount(() => {
             <div v-if="defaultKeyVisible" class="config-default-key-block">
               <div class="config-default-key-head">
                 <div>
-                  <h3>默认端点密钥</h3>
-                  <p>仅默认文字模型使用；配置自带的密钥优先，修改后需保存草稿或应用生效</p>
+                  <h3>官方 DeepSeek 密钥</h3>
+                  <p>用于官方模型和 Search / Fetch。外部聊天端点在对应模型配置中填写专用密钥。</p>
                 </div>
                 <span class="config-key" :class="{ ok: current().secret?.configured }">{{ keyLabel(current().secret) }}</span>
               </div>
               <input
-                v-model="current().draft.api_key"
+                v-model="current().draft.official_api_key"
                 class="config-default-key-input"
                 type="password"
-                aria-label="默认端点密钥"
+                aria-label="官方 DeepSeek 密钥"
                 :placeholder="current().secret?.configured ? `已配置 ····${current().secret.last_four}（留空保持不变）` : '输入新密钥'"
               />
             </div>
@@ -707,6 +741,46 @@ onBeforeUnmount(() => {
                   <input v-model="tool.enabled" type="checkbox" /><span class="switch"></span>
                 </label>
               </div>
+            </div>
+
+            <div class="tool-group">
+              <div class="tool-group-title">
+                <div><h3>联网搜索与网页读取</h3><p>官方 DeepSeek 默认使用服务端联网；切换其他模型时可按需手动开启独立搜索与抓取</p></div>
+                <span>{{ serverWebActive ? '服务端联网生效中' : `${manualWebTools.filter((t: any) => isManualWebToolEnabled(t.name)).length}/${manualWebTools.length} manual` }}</span>
+              </div>
+              <div class="tool-card-grid">
+                <label class="switch-card" :class="{ disabled: !serverWebSupported }" :title="serverWebSupported ? '由官方 DeepSeek 服务端自动执行搜索、深度思考搜索与链接阅读' : '当前非官方 DeepSeek 端点或不支持的模型，服务端联网不可用'">
+                  <div>
+                    <strong>DeepSeek 服务端联网工具</strong>
+                    <small>{{ serverWebSupported ? 'deepseek_web_search + deepseek_read_url' : '当前模型不支持服务端联网' }}</small>
+                  </div>
+                  <input v-model="current().draft.deepseek_web_tools" type="checkbox" :disabled="!serverWebSupported" /><span class="switch"></span>
+                </label>
+                <label
+                  v-for="wtool in manualWebTools"
+                  :key="wtool.name"
+                  class="switch-card"
+                  :class="{ disabled: serverWebActive }"
+                  :title="serverWebActive ? '已开启官方服务端联网，独立工具自动关闭以避免双重联网' : wtool.description"
+                >
+                  <div>
+                    <strong>{{ wtool.name }}</strong>
+                    <small>{{ serverWebActive ? '已由服务端联网接管' : '按需开启 · DeepSeek Search/Fetch API' }}</small>
+                  </div>
+                  <input
+                    type="checkbox"
+                    :checked="!serverWebActive && isManualWebToolEnabled(wtool.name)"
+                    :disabled="serverWebActive"
+                    @change="toggleManualWebTool(wtool.name, $event)"
+                  /><span class="switch"></span>
+                </label>
+              </div>
+              <p v-if="!serverWebActive && !webToolsMeta.deepseek_key_configured" class="web-tools-note warn">
+                手动开启 web_search / web_fetch 时，请通过部署配置或本页填写官方 DeepSeek 密钥。
+              </p>
+              <p v-else-if="serverWebActive" class="web-tools-note">
+                联网由 DeepSeek 执行。开启思考时使用深度搜索，图片可按需载入并插入回复。
+              </p>
             </div>
 
             <div class="tool-group mcp-group">

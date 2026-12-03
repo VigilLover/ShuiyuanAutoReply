@@ -415,7 +415,7 @@ class McpConfigurationTests(unittest.IsolatedAsyncioTestCase):
         model.disabled_mcp_tools = set()
         model.state_store = None
         model.prompt_scope = SimpleNamespace(value="web")
-        mcp_tool = SimpleNamespace(name="get_system_time")
+        mcp_tool = SimpleNamespace(name="get_chuangka_menu")
         builtin_tool = SimpleNamespace(name="builtin")
         model._load_mcp_tools = AsyncMock(return_value=[mcp_tool])
         model._load_shuiyuan_tools = MagicMock(return_value=[builtin_tool])
@@ -428,17 +428,17 @@ class McpConfigurationTests(unittest.IsolatedAsyncioTestCase):
         bound_tools = model.llm.bind_tools.call_args.args[0]
         self.assertEqual(
             [tool.name for tool in bound_tools],
-            ["builtin"],
+            ["get_chuangka_menu", "builtin"],
         )
 
     async def test_disabled_mcp_tool_is_not_bound(self):
         model = MentionChatModel.__new__(MentionChatModel)
         model.provider_settings = SimpleNamespace(mcp_server_url="http://mcp.test/sse")
         model.enabled_tools = None
-        model.disabled_mcp_tools = {"get_system_time"}
+        model.disabled_mcp_tools = {"get_chuangka_menu"}
         model.state_store = None
         model.prompt_scope = SimpleNamespace(value="web")
-        mcp_tool = SimpleNamespace(name="get_system_time")
+        mcp_tool = SimpleNamespace(name="get_chuangka_menu")
         model._load_mcp_tools = AsyncMock(return_value=[mcp_tool])
         model._load_shuiyuan_tools = MagicMock(return_value=[])
         model.memory_model = SimpleNamespace(initialize=AsyncMock(), tools=[])

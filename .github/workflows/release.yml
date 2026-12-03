@@ -64,6 +64,7 @@ jobs:
           export POSTGRES_IMAGE="ghcr.io/vigillover/shuiyuan-postgres:$VERSION"
           export MCP_IMAGE="ghcr.io/vigillover/shuiyuan-mcp:$VERSION"
           docker run --rm "$BOT_IMAGE" python -c "import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ('torch','sentence_transformers','neo4j','neomodel'))"
+          docker run --rm "$MCP_IMAGE" python -c "import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ('ddgs','bs4','requests'))"
           python3 scripts/ci/integration.py
       - name: Publish tested images and immutable bundle
         env:

@@ -1,3 +1,6 @@
+from .deepseek_search import DeepSeekSearchClient, DeepSeekSearchError
+
+
 class StaticToolProvider:
     def __init__(self, tools) -> None:
         self._tools = tuple(tools)
@@ -6,4 +9,4 @@ class StaticToolProvider:
         return list(self._tools)
 
 
-__all__ = ["StaticToolProvider"]
+__all__ = ["DeepSeekSearchClient", "DeepSeekSearchError", "StaticToolProvider"]

@@ -58,6 +58,7 @@ class ShuiyuanToolsWrapper:
             "cursor_conflict": "继续翻页时只传 cursor，不要再带其他筛选参数",
             "search_limit_reached": "换更具体的关键词或加 topic_id/username 缩小范围",
             "forbidden": "该内容当前账号不可见，忽略它继续作答",
+            "use_forum_tools": "用 forum_read 读取帖子或图片，用 users 读取头像",
         }
         result = {
             "status": "error",

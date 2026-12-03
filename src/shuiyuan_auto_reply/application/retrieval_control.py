@@ -10,7 +10,8 @@ READ_TOOLS = frozenset(
         "forum_read",
         "users",
         "web_search",
-        "web_read",
+        "web_fetch",
+        "load_web_image",
         "get_chuangka_menu",
     }
 )

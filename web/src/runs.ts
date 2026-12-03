@@ -13,7 +13,7 @@ export interface ToolStep {
   outputPreview?: string
   endEventId?: number
   endDeferred?: boolean
-  status: 'running' | 'completed' | 'failed'
+  status: 'running' | 'completed' | 'failed' | 'unknown'
   elapsed?: number
   hint?: string
   artifactId?: string
@@ -148,6 +148,34 @@ export function groupRounds(events: RunEvent[]): Round[] {
           round.reasoningEventId = event.id
           round.reasoningLength = num(payload.text_length)
           round.reasoningDeferred = true
+        }
+        break
+      }
+      case 'model.web_tools': {
+        const calls = Array.isArray(payload.calls) ? payload.calls : []
+        if (calls.length) {
+          const round = ensureRound()
+          calls.forEach((call: any, idx: number) => {
+            const name = String(call?.name || 'deepseek_web_search')
+            const args = call?.action || (call?.queries ? { queries: call.queries } : call?.page ? { url: call.page.url } : {})
+            const outputPayload: Record<string, unknown> = {}
+            if (call?.kind) outputPayload.kind = call.kind
+            if (call?.page) outputPayload.page = call.page
+            if (Array.isArray(call?.sources) && call.sources.length) outputPayload.sources = call.sources
+            if (call?.error) outputPayload.error = call.error
+            const status = call?.status
+            round.tools.push({
+              key: `${event.id}:${idx}`,
+              name,
+              arguments: args,
+              output: Object.keys(outputPayload).length ? JSON.stringify(outputPayload, null, 2) : '',
+              status: status === 'completed' || status === 'failed'
+                ? status
+                : status === 'in_progress' || status === 'searching'
+                  ? 'running'
+                  : 'unknown',
+            })
+          })
         }
         break
       }
