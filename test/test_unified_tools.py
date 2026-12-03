@@ -306,3 +306,10 @@ def test_legacy_tool_names_map_to_unified_tools():
         "prepare_image_references",
     ]
     assert migrate_tool_names(names) == ["forum_search", "users", "generate_image"]
+
+
+def test_forum_search_docstring_forbids_non_forum_queries():
+    doc = ShuiyuanToolsWrapper.forum_search.__doc__ or ""
+    assert "何时用：" in doc
+    assert "何时不用：" in doc
+    assert "非水源话题" in doc

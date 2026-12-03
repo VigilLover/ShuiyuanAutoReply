@@ -12,12 +12,12 @@ from shuiyuan_auto_reply.infrastructure.prompts import FilePromptRepository
 class PromptRepositoryTests(unittest.TestCase):
     # Hashes are deliberately frozen: changing a policy template must update them
     # by hand so a prompt edit is never an accident. Last revised with rules
-    # version 9 (selected web images).
+    # version 10 (restrict forum_search scope).
     def test_wolf_system_prompt_v2_snapshot(self):
         bundle = FilePromptRepository().load("wolf_lumine", set())
         self.assertEqual(
             sha256(bundle.system_prompt.encode()).hexdigest(),
-            "3a7bbd23b9708f7e96710ecb939ff1fc55ab05a6ed373502b9435ef2e092ff28",
+            "501a190b09cf7b11cfb194080d57de0e9b324bbaca8145225cf8eafa14bc56d2",
         )
 
     def test_unknown_persona_falls_back_to_wolf(self):
@@ -25,7 +25,7 @@ class PromptRepositoryTests(unittest.TestCase):
         self.assertEqual(bundle.persona_id, "wolf_lumine")
         self.assertEqual(
             sha256(bundle.system_prompt.encode()).hexdigest(),
-            "eed19551e2a03bbafd6d834479b01e177d18d1479c72a80952039a154f54ce05",
+            "252cd7f954d4ef0e315bf8b6422646e2be32adbd4fce42a7848b5bfb80b8022c",
         )
 
     def test_older_rule_defaults_remain_recognized_for_managed_migration(self):
@@ -42,6 +42,7 @@ class PromptRepositoryTests(unittest.TestCase):
             "b674823b96cb287c93fee334fa4f1597259fdeb12985c5a3d799eb46eb30475c",
             "33f1a319e2be7999057b03e104ece0539614fbfaa60a6a60d546703f577e3aa1",
             "d59ddfab980bba895c7d80adc365e1ccc9bc24e312c3a663269e23350ac93a8d",
+            "3a7bbd23b9708f7e96710ecb939ff1fc55ab05a6ed373502b9435ef2e092ff28",
         ):
             self.assertEqual(
                 known[digest], {"persona_id": "wolf_lumine", "scope": "forum"}
@@ -53,11 +54,11 @@ class PromptRepositoryTests(unittest.TestCase):
         multimodal = repository.load("wolf_lumine", {"multimodal"}).system_prompt
         self.assertEqual(
             sha256(archive.encode()).hexdigest(),
-            "a6e385829bd6a4312dd3b8dd04834f1ea22d1b5e17ed7d3c5b7c0d6db1be04c5",
+            "d9c203bbb2303d0c70216e6a9d7b3195390d53cfd6ea0051ba66858f4d8d7bf2",
         )
         self.assertEqual(
             sha256(multimodal.encode()).hexdigest(),
-            "395eb961d0db0eeaeb7e9be1ec23cebd388f58d57b3acac0b50a7a57bdbfa602",
+            "7cb33f60af37d915ca58e5a93a7f6a6e77ac7ae5d260eaa97e9f125fd949527d",
         )
 
     def test_web_prompt_keeps_shared_rules_without_forum_write_capabilities(self):
@@ -76,6 +77,14 @@ class PromptRepositoryTests(unittest.TestCase):
         self.assertNotIn("artifact://", prompt)
         self.assertIn("不描述查询、工具、失败、重试或核实过程", prompt)
         self.assertNotIn("最终只输出给用户【{username}】看的回帖正文", prompt)
+        forum_prompt = (
+            FilePromptRepository()
+            .load("wolf_lumine", set(), PromptScope.FORUM)
+            .system_prompt
+        )
+        self.assertIn("不要调用 forum_search", forum_prompt)
+        self.assertIn("不要调用 forum_search", prompt)
+        self.assertNotIn("网络上找不到时", prompt)
         rendered = ChatPromptTemplate.from_template(prompt).invoke(
             {
                 "user_id": "web:account-a",
