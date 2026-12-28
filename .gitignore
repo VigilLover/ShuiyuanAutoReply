@@ -267,3 +267,9 @@ deploy/runtime.env
 reports/
 dist-release/
 transfer/
+# Package only the normalized annual recap stickers.
+!src/shuiyuan_auto_reply/assets/
+src/shuiyuan_auto_reply/assets/*
+!src/shuiyuan_auto_reply/assets/annual_emojis/
+src/shuiyuan_auto_reply/assets/annual_emojis/*
+!src/shuiyuan_auto_reply/assets/annual_emojis/*.png

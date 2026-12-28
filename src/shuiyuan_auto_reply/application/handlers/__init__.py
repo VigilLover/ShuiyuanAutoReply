@@ -1,3 +1,4 @@
+from .annual_recap import AnnualRecapHandler
 from .chat import CallbackChatHandler, ChatHandler
 from .clear import ClearHandler
 from .dice import DiceHandler
@@ -6,6 +7,7 @@ from .pet import PetHandler
 from .poll import PollHandler
 
 __all__ = [
+    "AnnualRecapHandler",
     "CallbackChatHandler",
     "ChatHandler",
     "ClearHandler",

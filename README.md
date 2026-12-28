@@ -26,6 +26,9 @@ shuiyuan-bot wolf_lumine --web --web-host 127.0.0.1 --web-port 11451
 `web/`。如将监听地址改为 `0.0.0.0` 或通过反向代理暴露到其他设备，应在代理层
 自行增加认证与访问控制。
 
+在水源论坛发帖或回复时输入 `@wolf_lumine 【年度总结】`，可查看本人今年的论坛互动卡。
+追加四位年份可查询往年。统计范围、字体和归档步骤见[年度总结](docs/annual-recap.md)。
+
 网页会话默认直接聊天，`【帮助】` 和 `【rua】` 分别进入网页专用 Handler。
 网页 Runtime 与论坛 Bot 固定使用 `deepseek-v4-flash-vision-exp` 和
 `DEEPSEEK_API_KEY`，不配置 fallback。网页支持一次上传最多 20 张、每张 20MB

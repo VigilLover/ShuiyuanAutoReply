@@ -45,7 +45,7 @@ class ConversationIdentityTests(unittest.TestCase):
 
         self.assertEqual(
             list(MENTION_HANDLER_PRIORITIES),
-            ["help", "rua", "clear", "chat", "dice", "poll"],
+            ["help", "rua", "clear", "annual_recap", "chat", "dice", "poll"],
         )
 
     def test_forum_and_api_keys_cannot_collide(self):
@@ -68,6 +68,16 @@ class BotServiceTests(unittest.IsolatedAsyncioTestCase):
         self.service = BotService(
             self.sessions, HandlerRegistry([self.chat]), chat_handler_name="chat"
         )
+
+    async def test_annual_recap_never_opens_a_session(self):
+        from unittest.mock import AsyncMock
+
+        sessions = AsyncMock()
+        annual = FakeHandler("annual_recap", 35)
+        service = BotService(sessions, HandlerRegistry([annual, self.chat]))
+        await service.reply(request("annual", DispatchMode.AUTO))
+        self.assertEqual(annual.calls, 1)
+        self.assertFalse(sessions.mock_calls)
 
     async def test_two_api_sessions_are_isolated(self):
         first = request("a")

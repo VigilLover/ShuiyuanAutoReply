@@ -15,6 +15,7 @@ from typing import Any
 
 import aiosqlite
 
+from shuiyuan_auto_reply.application.annual_recap import positive_id
 from shuiyuan_auto_reply.application.events import current_run_id
 from shuiyuan_auto_reply.domain import (
     AttachmentRef,
@@ -227,6 +228,49 @@ CREATE TABLE IF NOT EXISTS run_events (
   event_type TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_run ON run_events(run_id, id);
+CREATE TABLE IF NOT EXISTS annual_recap_archive (
+    post_id INTEGER PRIMARY KEY CHECK (post_id > 0),
+
+    bot_id TEXT NOT NULL,
+    persona_id TEXT NOT NULL,
+
+    acting_user_id INTEGER
+        CHECK (acting_user_id IS NULL OR acting_user_id > 0),
+    acting_username TEXT NOT NULL,
+
+    topic_id INTEGER NOT NULL CHECK (topic_id > 0),
+    topic_title TEXT NOT NULL DEFAULT '',
+    topic_updated_at TEXT,
+
+    occurred_at TEXT NOT NULL,
+
+    reply_chars INTEGER NOT NULL CHECK (reply_chars >= 0),
+    image_count INTEGER NOT NULL CHECK (image_count >= 0),
+
+    stats_version INTEGER NOT NULL DEFAULT 1,
+    imported_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_annual_archive_actor_time
+ON annual_recap_archive (
+    bot_id, persona_id, acting_user_id, occurred_at
+);
+
+CREATE INDEX IF NOT EXISTS idx_annual_archive_username_time
+ON annual_recap_archive (
+    bot_id, persona_id, LOWER(acting_username), occurred_at
+);
+
+CREATE INDEX IF NOT EXISTS idx_runs_annual_completed
+ON runs (started_at, conversation_id, request_id)
+WHERE status = 'completed';
+
+CREATE INDEX IF NOT EXISTS idx_messages_annual_assistant
+ON messages (run_id, created_at)
+WHERE role = 'assistant' AND status = 'completed';
+
+CREATE INDEX IF NOT EXISTS idx_events_annual_accepted
+ON run_events (run_id, event_type, id);
 CREATE TABLE IF NOT EXISTS artifacts (
   id TEXT PRIMARY KEY, conversation_id TEXT REFERENCES conversations(id) ON DELETE CASCADE,
   run_id TEXT REFERENCES runs(id) ON DELETE SET NULL, local_path TEXT NOT NULL,
@@ -569,6 +613,8 @@ class SQLiteStateStore:
         payload = {
             "content": request.content,
             "username": request.actor.username,
+            "acting_user_id": positive_id(request.actor.external_id),
+            "acting_username": request.actor.username,
             "display_name": request.actor.display_name,
             "handler": handler,
             "topic_id": forum.topic_id,
