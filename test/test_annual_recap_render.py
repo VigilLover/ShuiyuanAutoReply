@@ -80,3 +80,18 @@ def test_font_detection(monkeypatch):
         with pytest.raises(RuntimeError, match="Noto Sans CJK SC"):
             font_face(False)
     font_face.cache_clear()
+
+
+def test_excluded_emojis():
+    names = set(emoji_names())
+    assert len(names) == 14
+    assert names.isdisjoint(
+        {
+            "sheet2_11.png",
+            "sheet2_18.png",
+            "sheet2_20.png",
+            "sheet2_21.png",
+            "sheet2_22.png",
+            "sheet2_23.png",
+        }
+    )

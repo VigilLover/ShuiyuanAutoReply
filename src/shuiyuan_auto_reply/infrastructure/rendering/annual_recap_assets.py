@@ -5,15 +5,29 @@ from threading import local
 
 from PIL import Image, ImageFont
 
+EXCLUDED_EMOJI_NAMES = frozenset(
+    {
+        "sheet2_11.png",
+        "sheet2_18.png",
+        "sheet2_20.png",
+        "sheet2_21.png",
+        "sheet2_22.png",
+        "sheet2_23.png",
+    }
+)
+
 
 @cache
 def emoji_names() -> tuple[str, ...]:
     directory = files("shuiyuan_auto_reply").joinpath("assets", "annual_emojis")
-    names = tuple(
+    packaged = tuple(
         sorted(p.name for p in directory.iterdir() if p.name.endswith(".png"))
     )
-    if len(names) != 20:
+    if len(packaged) != 20:
         raise RuntimeError("年度总结表情包不完整")
+    names = tuple(name for name in packaged if name not in EXCLUDED_EMOJI_NAMES)
+    if not names:
+        raise RuntimeError("年度总结可选表情包为空")
     return names
 
 
