@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+from datetime import date
 from pathlib import Path
 
 from shuiyuan_auto_reply.bootstrap.deployment import (
@@ -46,13 +47,61 @@ def parser():
         item = commands.add_parser(command)
         item.add_argument("path")
         item.add_argument("--writers-stopped", action="store_true", required=True)
+    annual = commands.add_parser("annual-recap").add_subparsers(
+        dest="action", required=True
+    )
+    export = annual.add_parser("export")
+    load = annual.add_parser("import")
+    check = annual.add_parser("check")
+    for item in (export, load, check):
+        item.add_argument("--db", type=Path, required=item is export)
+    for item in (export, check):
+        item.add_argument("--bot", default="wolf_lumine")
+        item.add_argument("--persona", default="wolf_lumine")
+    for item in (export, load):
+        item.add_argument("--expect-count", type=int)
+    export.add_argument("--from", dest="start", type=date.fromisoformat, required=True)
+    export.add_argument("--until", type=date.fromisoformat, required=True)
+    export.add_argument("--output", type=Path, required=True)
+    load.add_argument("--input", type=Path, required=True)
+    load.add_argument("--dry-run", action="store_true")
+    check.add_argument("--year", type=int, required=True)
     return root
 
 
 async def run(args, config):
     from shuiyuan_auto_reply.infrastructure.operations import migration
 
-    if args.command == "config":
+    if args.command == "annual-recap":
+        from shuiyuan_auto_reply.infrastructure.operations.annual_recap_archive import (
+            check_archive,
+            export_archive,
+            import_archive,
+        )
+
+        path = (
+            args.db
+            or Path(
+                config.section("paths")["state_dir"] or "~/.shuiyuan-auto-reply"
+            ).expanduser()
+            / "state.sqlite3"
+        )
+        if args.action == "export":
+            report = export_archive(
+                path,
+                args.output,
+                args.bot,
+                args.persona,
+                args.start,
+                args.until,
+                args.expect_count,
+            )
+        elif args.action == "import":
+            report = import_archive(path, args.input, args.dry_run, args.expect_count)
+        else:
+            report = check_archive(path, args.year, args.bot, args.persona)
+        print(json.dumps(report))
+    elif args.command == "config":
         print(json.dumps(config.redacted(), indent=2))
     elif args.command == "db":
         await migration.migrate_database()

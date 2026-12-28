@@ -19,7 +19,7 @@ RUN uv sync --frozen --no-dev --extra server --no-editable
 RUN .venv/bin/python -c "import importlib.util; assert all(importlib.util.find_spec(m) is None for m in ('torch','sentence_transformers','neo4j','neomodel'))"
 
 FROM python:3.12.11-slim-bookworm@sha256:519591d6871b7bc437060736b9f7456b8731f1499a57e22e6c285135ae657bf7 AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends libpq5 libgl1 libglib2.0-0 libfontconfig1 libfreetype6 liblz4-1 libzstd1 ca-certificates && rm -rf /var/lib/apt/lists/* \
+RUN apt-get update && apt-get install -y --no-install-recommends libpq5 libgl1 libglib2.0-0 libfontconfig1 fonts-noto-cjk libfreetype6 liblz4-1 libzstd1 ca-certificates && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 10001 bot && useradd -u 10001 -g bot -m bot \
     && mkdir -p /var/lib/shuiyuan /var/tmp/shuiyuan && chown -R bot:bot /var/lib/shuiyuan /var/tmp/shuiyuan
 COPY --from=postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3 /usr/lib/postgresql/17/bin/pg_dump /usr/local/bin/pg_dump

@@ -12,6 +12,7 @@ from shuiyuan_auto_reply.application.events import (
     set_execution_context,
 )
 from shuiyuan_auto_reply.application.handlers import (
+    AnnualRecapHandler,
     CallbackChatHandler,
     ClearHandler,
     DiceHandler,
@@ -43,16 +44,21 @@ from shuiyuan_auto_reply.infrastructure.persistence import (
     SQLiteExecutionObserver,
     SQLiteSessionRepository,
 )
+from shuiyuan_auto_reply.infrastructure.rendering.annual_recap import (
+    PillowAnnualRecapRenderer,
+)
 from shuiyuan_auto_reply.shuiyuan.objects import User, UserActionDetails
 from shuiyuan_auto_reply.shuiyuan.shuiyuan_model import ShuiyuanModel
 from shuiyuan_auto_reply.shuiyuan.user_action_model import BaseUserActionModel
 
+from .annual_recap import AnnualRecapFeature
 from .mention_pet_model import MentionPetModel
 
 MENTION_HANDLER_PRIORITIES = {
     "help": 10,
     "rua": 20,
     "clear": 30,
+    "annual_recap": 35,
     "chat": 40,
     "dice": 50,
     "poll": 60,
@@ -114,6 +120,12 @@ class MentionModel(BaseUserActionModel):
         self.media_publisher = ForumReplyMediaPublisher(
             self.media_uploader, state_store
         )
+        self.annual_recap = AnnualRecapFeature(
+            state_store,
+            self.media_publisher,
+            self.output_formatter,
+            PillowAnnualRecapRenderer(self.username, self.trigger_word),
+        )
         self.bot_service = BotService(
             (
                 SQLiteSessionRepository(state_store)
@@ -136,6 +148,11 @@ class MentionModel(BaseUserActionModel):
                         lambda raw: "【清除历史】" in raw,
                         self._handle_clear,
                         MENTION_HANDLER_PRIORITIES["clear"],
+                    ),
+                    AnnualRecapHandler(
+                        lambda raw: "【年度总结】" in raw,
+                        self.annual_recap.handle,
+                        MENTION_HANDLER_PRIORITIES["annual_recap"],
                     ),
                     CallbackChatHandler(
                         lambda raw: self._parse_prompt_text(raw, self.trigger_word)
@@ -611,7 +628,8 @@ class MentionModel(BaseUserActionModel):
             "3. 输入【投掷】+ndm，投掷 n 个 1 到 m 之间的随机数 :game_die:\n"
             "4. 输入【抽选】+topic_id/post_number，随机抽选该帖中的投票结果，或者直接回复包含投票的帖子进行抽选 :ballot_box:\n"
             "5. 输入【帮助】，查看该帮助信息 :question:\n"
-            "6. 输入【rua】，可以rua一下小狼哦 :kissing_cat:"
+            "6. 输入【rua】，可以rua一下小狼哦 :kissing_cat:\n"
+            "7. 输入【年度总结】查看本人的论坛年度总结，可追加四位年份。"
         )
 
     async def _rua_condition(self, raw: str, username: str, name: str) -> Optional[str]:
@@ -740,7 +758,7 @@ class MentionModel(BaseUserActionModel):
 
         try:
             await transition("running", "run.started", {"handler": handler.name})
-            if self.runtime_refresher is not None:
+            if handler.name != "annual_recap" and self.runtime_refresher is not None:
                 try:
                     await self.runtime_refresher()
                 except Exception:

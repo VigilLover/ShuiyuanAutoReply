@@ -50,6 +50,7 @@ jobs:
         run: |
           uv build --wheel --out-dir dist
           uv run --no-sync python scripts/ci/check_prompt_package.py dist/*.whl
+          uv run --no-sync python scripts/ci/check_annual_assets.py dist/*.whl
       - name: CLI and compose checks
         run: |
           uv run --no-sync shuiyuan-ops --help

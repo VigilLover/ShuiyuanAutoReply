@@ -52,6 +52,7 @@ include = ["shuiyuan_auto_reply*"]
 
 [tool.setuptools.package-data]
 shuiyuan_auto_reply = [
+    "assets/annual_emojis/*.png",
     "prompts/manifest.json",
     "prompts/legacy_defaults.json",
     "prompts/personas/*.txt",

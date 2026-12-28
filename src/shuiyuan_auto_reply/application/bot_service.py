@@ -41,6 +41,8 @@ class BotService:
         self, request: ReplyRequest, handler: MessageHandler
     ) -> ReplyResult:
         """Execute an admitted forum request under its caller-owned observer."""
+        if handler.name == "annual_recap":
+            return await handler.handle(BotContext(request=request, history=()))
         history = tuple(await self._sessions.load(request.conversation))
         result = await handler.handle(BotContext(request=request, history=history))
         if handler.name == "clear":
@@ -59,19 +61,10 @@ class BotService:
         run_id = await observer.start(request) if observer else None
         tokens = set_execution_context(observer, run_id, request.actor.memory_id)
         try:
-            history = tuple(await self._sessions.load(request.conversation))
-            context = BotContext(request=request, history=history)
-
-            if request.dispatch_mode is DispatchMode.CHAT_ONLY:
-                handler = self._handlers.by_name(self._chat_handler_name)
-                result = await handler.handle(context)
-            else:
-                handler, result = await self._dispatch_auto(context)
-
-            if handler.name == "clear":
-                await self._sessions.clear(request.conversation)
-            else:
-                await self._sessions.append(request.conversation, request, result)
+            handler = await self.match(request)
+            if handler is None:
+                raise LookupError("No message handler matched the request")
+            result = await self.reply_matched(request, handler)
             if observer:
                 await observer.finish(result)
             return result
@@ -81,12 +74,6 @@ class BotService:
             raise
         finally:
             reset_execution_context(tokens)
-
-    async def _dispatch_auto(self, context: BotContext):
-        for handler in self._handlers.handlers:
-            if await handler.matches(context):
-                return handler, await handler.handle(context)
-        raise LookupError("No message handler matched the request")
 
     async def clear_conversation(self, conversation) -> None:
         await self._sessions.clear(conversation)

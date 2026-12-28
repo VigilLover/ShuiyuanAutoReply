@@ -104,3 +104,34 @@ class ForumOutputContract(unittest.TestCase):
             "[right]这里是AI小狼<small>(Pumpkin Edition)</small> :robot: [/right]\n"
             "</div>\n\n<!-- abcdefghijklmnopqrst -->\n<!-- 来自小狼的自动回复 -->",
         )
+
+
+class AnnualRecapContracts(unittest.TestCase):
+    def test_adapters_match_protocols(self):
+        import inspect
+
+        from shuiyuan_auto_reply.application.ports.annual_recap import (
+            AnnualInteractionRepository,
+            AnnualRecapRenderer,
+        )
+        from shuiyuan_auto_reply.infrastructure.persistence.annual_recap import (
+            SQLiteAnnualInteractionRepository,
+        )
+        from shuiyuan_auto_reply.infrastructure.rendering.annual_recap import (
+            PillowAnnualRecapRenderer,
+        )
+
+        for port, adapter in [
+            (
+                AnnualInteractionRepository.list_interactions,
+                SQLiteAnnualInteractionRepository.list_interactions,
+            ),
+            (AnnualRecapRenderer.render, PillowAnnualRecapRenderer.render),
+        ]:
+            self.assertEqual(
+                inspect.iscoroutinefunction(port), inspect.iscoroutinefunction(adapter)
+            )
+            self.assertEqual(
+                list(inspect.signature(port).parameters),
+                list(inspect.signature(adapter).parameters),
+            )

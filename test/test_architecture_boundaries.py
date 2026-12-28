@@ -20,6 +20,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
     def test_application_does_not_import_frameworks_or_infrastructure(self):
         forbidden = (
             "aiohttp",
+            "PIL",
+            "sqlite3",
             "fastapi",
             "sqlalchemy",
             "neo4j",

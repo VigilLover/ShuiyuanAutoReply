@@ -27,6 +27,50 @@ class DeterministicEmbeddings(Embeddings):
         return [x / norm for x in vector]
 
 
+async def check_annual_recap(store):
+    import sqlite3
+    from datetime import date
+
+    from PIL import Image
+
+    from shuiyuan_auto_reply.application.annual_recap import aggregate
+    from shuiyuan_auto_reply.domain import ActorRef, Channel
+    from shuiyuan_auto_reply.domain.annual_recap import AnnualInteraction
+    from shuiyuan_auto_reply.infrastructure.rendering.annual_recap import (
+        PillowAnnualRecapRenderer,
+    )
+    from shuiyuan_auto_reply.infrastructure.rendering.annual_recap_assets import (
+        emoji,
+        emoji_names,
+    )
+
+    with sqlite3.connect(store.path) as db:
+        indexes = {r[1] for r in db.execute("PRAGMA index_list(annual_recap_archive)")}
+        assert {
+            "idx_annual_archive_actor_time",
+            "idx_annual_archive_username_time",
+        } <= indexes
+    await store.initialize(migrate=True)
+    assert all(emoji(name).getbbox() for name in emoji_names())
+    recap = aggregate(
+        2026,
+        ActorRef(Channel.FORUM, "1", "example", "测试用户"),
+        (
+            AnnualInteraction(
+                1, 1, "示例 Topic 123", "2026-01-02T00:00:00+00:00", 123, 1
+            ),
+        ),
+        date(2026, 12, 31),
+    )
+    target = store.path.parent / "artifacts" / "annual-smoke.png"
+    target.parent.mkdir(exist_ok=True)
+    target.write_bytes(PillowAnnualRecapRenderer().render(recap))
+    with Image.open(target) as image:
+        assert image.size == (1040, 1146)
+        image.verify()
+    target.unlink()
+
+
 async def main():
     import base64
 
@@ -66,6 +110,7 @@ state_dir="/tmp/validation-state"
     embedding._instance = DeterministicEmbeddings()
     embedding._fingerprint = config.fingerprint
     await migrate_database()
+    await check_annual_recap(SQLiteStateStore())
     from sqlalchemy import text
 
     from shuiyuan_auto_reply.infrastructure.retrieval.postgres import engine_for
