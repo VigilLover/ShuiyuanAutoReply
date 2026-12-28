@@ -28,8 +28,9 @@ from shuiyuan_auto_reply.shuiyuan.shuiyuan_model import ShuiyuanModel
 
 def parse_year(raw: str, current: int, bot: str) -> int:
     cleaned = ShuiyuanModel.remove_shuiyuan_signature(raw)
-    suffix = cleaned.partition("【年度总结】")[2].strip()
-    suffix = re.sub(rf"\s*@{re.escape(bot)}$", "", suffix, flags=re.I).strip()
+    after_trigger = cleaned.partition("【年度总结】")[2]
+    first_line = after_trigger.split("\r", 1)[0].split("\n", 1)[0].strip()
+    suffix = re.sub(rf"\s*@{re.escape(bot)}$", "", first_line, flags=re.I).strip()
     if not suffix:
         return current
     if not re.fullmatch("[1-9][0-9]{3}", suffix):
@@ -64,11 +65,13 @@ class AnnualRecapFeature:
         publisher: ForumReplyMediaPublisher,
         formatter: ForumOutputFormatter,
         renderer: AnnualRecapRenderer,
+        nickname: str = "小狼bot",
     ) -> None:
         self.store = store
         self.publisher = publisher
         self.formatter = formatter
         self.renderer = renderer
+        self.nickname = nickname
 
     async def handle(self, context: BotContext) -> str:
         request = context.request
@@ -76,7 +79,7 @@ class AnnualRecapFeature:
         try:
             year = parse_year(request.content, today.year, request.conversation.bot_id)
         except ValueError as exc:
-            return self.formatter.make_unique(str(exc))
+            return self.formatter.format_chat(str(exc), self.nickname)
         fallback = "小狼暂时没能整理好年度记录，请稍后再试。"
         stage = "aggregate"
         try:
@@ -144,10 +147,10 @@ class AnnualRecapFeature:
             ):
                 raise RuntimeError("未收到有效的论坛图片地址")
             await emit_event("annual_recap.uploaded", dict(year=year))
-            return self.formatter.make_unique(publication.text)
+            return self.formatter.format_chat(publication.text, self.nickname)
         except Exception as exc:
             await emit_event("annual_recap.failed", dict(year=year, stage=stage))
             raise ReplyGenerationError(
                 f"annual recap {stage} failed: {exc}",
-                fallback_text=self.formatter.make_unique(fallback),
+                fallback_text=self.formatter.format_chat(fallback, self.nickname),
             ) from exc

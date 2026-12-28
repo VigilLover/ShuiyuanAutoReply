@@ -125,6 +125,7 @@ class MentionModel(BaseUserActionModel):
             self.media_publisher,
             self.output_formatter,
             PillowAnnualRecapRenderer(self.username, self.trigger_word),
+            nickname=self.nickname,
         )
         self.bot_service = BotService(
             (
